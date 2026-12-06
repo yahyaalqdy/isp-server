@@ -1,0 +1,13 @@
+{
+  "name": "isp-billing-server",
+  "version": "1.0.0",
+  "description": "سيرفر نظام إدارة شبكات الإنترنت — يعمل على الكمبيوتر",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.1"
+  }
+}
