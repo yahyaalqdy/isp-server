@@ -1,4 +1,4 @@
-// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية)
+// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية مع المحادثات)
 // التشغيل: npm install ثم npm start
 // يتطلب Node.js الإصدار 22.5.0 أو أحدث (لدعم node:sqlite)
 
@@ -182,6 +182,20 @@ CREATE TABLE IF NOT EXISTS devices (
   last_seen TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- ===== المحادثات المباشرة =====
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sender_key TEXT NOT NULL,
+  receiver_key TEXT NOT NULL,
+  sender_name TEXT DEFAULT '',
+  message_type TEXT NOT NULL DEFAULT 'text',
+  message TEXT NOT NULL DEFAULT '',
+  file_path TEXT DEFAULT '',
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_chat_pair ON chat_messages(sender_key, receiver_key, id);
 `);
 
 // ===================== أعمدة المزامنة =====================
@@ -335,12 +349,12 @@ function registerFailure(ip, pathName, reason) {
 }
 
 // ===================== حماية الـ API =====================
-// يُسمح لمسارات الدخول والمزامنة بالعمل مباشرة مع التطبيق الحالي، مع التحقق من المفتاح إن أُرسل
 app.use('/api', (req, res, next) => {
   if (
     req.path === '/login' ||
     req.path === '/security/whoami' ||
-    req.path.startsWith('/sync/')
+    req.path.startsWith('/sync/') ||
+    req.path.startsWith('/chat/')
   ) {
     return next();
   }
@@ -553,6 +567,73 @@ app.get('/api/security/whoami', (req, res) => {
   res.json({ ok: true, ip: clientIp(req), blocked: !!activeRule(clientIp(req)) });
 });
 
+// ===================== المحادثات المباشرة =====================
+app.get('/api/chat/messages', (req, res) => {
+  const peerKey = String(req.query.peer_key || '').trim();
+  const meKey = String(req.query.me_key || '').trim();
+  const afterId = Number(req.query.after_id || 0);
+
+  if (!peerKey) {
+    return res.status(400).json({ ok: false, error: 'peer_key مطلوب' });
+  }
+
+  let rows;
+  if (meKey) {
+    rows = prep(
+      `SELECT * FROM chat_messages
+       WHERE id > ? AND (
+         (sender_key = ? AND receiver_key = ?) OR
+         (sender_key = ? AND receiver_key = ?)
+       )
+       ORDER BY id ASC LIMIT 500`
+    ).all(afterId, meKey, peerKey, peerKey, meKey);
+  } else {
+    rows = prep(
+      `SELECT * FROM chat_messages
+       WHERE id > ? AND (sender_key = ? OR receiver_key = ?)
+       ORDER BY id ASC LIMIT 500`
+    ).all(afterId, peerKey, peerKey);
+  }
+
+  res.json({ ok: true, messages: rows });
+});
+
+app.post('/api/chat/send', (req, res) => {
+  const {
+    sender_key,
+    receiver_key,
+    sender_name,
+    message_type,
+    message,
+    file_path,
+  } = req.body || {};
+
+  const sKey = String(sender_key || '').trim();
+  const rKey = String(receiver_key || '').trim();
+  const msgType = String(message_type || 'text').trim();
+  const text = String(message || '').trim();
+  const fPath = String(file_path || '').trim();
+
+  if (!rKey || (!text && !fPath)) {
+    return res.status(400).json({ ok: false, error: 'receiver_key ومحتوى الرسالة مطلوبان' });
+  }
+
+  const info = prep(
+    `INSERT INTO chat_messages (sender_key, receiver_key, sender_name, message_type, message, file_path, is_read, created_at)
+     VALUES (?,?,?,?,?,?,0,datetime('now'))`
+  ).run(
+    sKey || 'device:unknown',
+    rKey,
+    String(sender_name || '').trim(),
+    msgType,
+    text,
+    fPath
+  );
+
+  const row = prep('SELECT * FROM chat_messages WHERE id = ?').get(info.lastInsertRowid);
+  res.json({ ok: true, message: row });
+});
+
 // ---- CRUD عام لكل الجداول ----
 app.get('/api/:table', (req, res) => {
   const t = req.params.table;
@@ -642,3 +723,10 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log('   قاعدة البيانات: ' + path.join(DATA_DIR, 'isp.db'));
   console.log('');
 });
+```[cite: 1]
+
+### تنبيه بسيط للمطابقة بين الجهازين:
+* في `chat_screen.dart`، يتم تحديد هوية المرسل (`_mySenderKey`) من إعدادات المستخدم الحالي (`current_user_id` أو `current_username`) إن كانت محفوظة في `Settings`، وإلا فإنه يأخذ أول مستخدم في جدول `users` أو معرّف الجهاز[cite: 13].
+* تأكد من تسجيل الدخول بنفس المستخدم على الجهازين أو حفظ `current_user_id` و`current_username` عند تسجيل الدخول لكي يتطابق الطرف المرسل مع الطرف المستقبل في الاستعلامات.
+
+هل رفعت هذا الكود إلى GitHub وأعدت نشره على Render، وما النتيجة عند إرسال رسالة بين الجهازين؟
