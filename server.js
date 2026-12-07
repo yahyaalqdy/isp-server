@@ -1,12 +1,6 @@
-// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت
-// يعمل على Windows/Linux، قاعدة بيانات SQLite داخل مجلد data/
-//
-// التشغيل:
-//   cd server
-//   npm install
-//   npm start
-//
-// ثم افتح من أي جهاز على الشبكة:  http://IP-الكمبيوتر:4100
+// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية)
+// التشغيل: npm install ثم npm start
+// يتطلب Node.js الإصدار 22.5.0 أو أحدث (لدعم node:sqlite)
 
 const express = require('express');
 const cors = require('cors');
@@ -18,6 +12,9 @@ const fs = require('fs');
 const PORT = process.env.PORT || 4100;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// مفتاح أمان للـ API
+const API_SECRET_KEY = process.env.API_SECRET_KEY || 'NetMaster_Secure_Key_2026';
 
 const db = new DatabaseSync(path.join(DATA_DIR, 'isp.db'));
 db.exec('PRAGMA journal_mode = WAL;');
@@ -32,8 +29,7 @@ function prep(sql) {
   };
 }
 
-
-// ===================== المخطط =====================
+// ===================== المخطط الكامل =====================
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,14 +141,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 -- ===== المزامنة =====
--- سجل التغييرات: كل صف يُعدَّل أو يُحذف يمر من هنا
 CREATE TABLE IF NOT EXISTS sync_changes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   tbl TEXT NOT NULL,
   row_id INTEGER NOT NULL,
-  op TEXT NOT NULL,              -- upsert | delete
-  data TEXT,                     -- JSON للصف
-  origin TEXT,                   -- device id الذي أنشأ التغيير
+  op TEXT NOT NULL,
+  data TEXT,
+  origin TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_sync_seq ON sync_changes(seq);
@@ -160,10 +155,10 @@ CREATE INDEX IF NOT EXISTS idx_sync_seq ON sync_changes(seq);
 CREATE TABLE IF NOT EXISTS ip_rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ip TEXT NOT NULL,
-  rule TEXT NOT NULL DEFAULT 'block',   -- block | temp | allow
+  rule TEXT NOT NULL DEFAULT 'block',
   reason TEXT,
-  expires_at TEXT,                      -- للحظر المؤقت
-  hits INTEGER NOT NULL DEFAULT 0,      -- كم مرة حاول
+  expires_at TEXT,
+  hits INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_by TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -190,7 +185,6 @@ CREATE TABLE IF NOT EXISTS devices (
 `);
 
 // ===================== أعمدة المزامنة =====================
-// كل صف يحمل updated_at وdirty (1 = لم يُرفع للسيرفر بعد)
 const SYNC_TABLES = [
   'users','packages','networks','main_devices','antennas','modems',
   'subscribers','vouchers','wallets','sales','tickets','deposits',
@@ -200,6 +194,42 @@ for (const t of SYNC_TABLES) {
   const names = cols.map((c) => c.name);
   if (!names.includes('updated_at')) db.exec(`ALTER TABLE ${t} ADD COLUMN updated_at TEXT`);
   if (!names.includes('dirty')) db.exec(`ALTER TABLE ${t} ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0`);
+}
+
+// ===================== مطابقة أعمدة المستخدمين وتصفية الحقول =====================
+const USER_EXTRA_COLS = {
+  email: 'TEXT',
+  job_title: 'TEXT',
+  bio: 'TEXT',
+  serial: 'TEXT',
+  biometric_enabled: 'INTEGER NOT NULL DEFAULT 0',
+  face_enabled: 'INTEGER NOT NULL DEFAULT 0',
+  pin: 'TEXT',
+};
+
+const existingUserCols = db
+  .prepare('PRAGMA table_info(users)')
+  .all()
+  .map((c) => c.name);
+
+for (const [colName, colDef] of Object.entries(USER_EXTRA_COLS)) {
+  if (!existingUserCols.includes(colName)) {
+    db.exec(`ALTER TABLE users ADD COLUMN ${colName} ${colDef}`);
+  }
+}
+
+function filterValidColumns(t, obj) {
+  const cols = db
+    .prepare(`PRAGMA table_info(${t})`)
+    .all()
+    .map((c) => c.name);
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (cols.includes(k) && v !== undefined) {
+      out[k] = typeof v === 'boolean' ? (v ? 1 : 0) : v;
+    }
+  }
+  return out;
 }
 
 // ===================== أدوات =====================
@@ -241,9 +271,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// ===================== حظر العناوين (فعلي) =====================
-const MAX_ATTEMPTS = 3;       // محاولات فاشلة قبل الحظر التلقائي
-const AUTO_BLOCK_MIN = 30;    // مدة الحظر التلقائي بالدقائق
+// ===================== حظر العناوين =====================
+const MAX_ATTEMPTS = 3;
+const AUTO_BLOCK_MIN = 30;
 
 function clientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
@@ -266,10 +296,8 @@ function activeRule(ip) {
   return null;
 }
 
-// كل طلب: هل العنوان محظور؟
 app.use((req, res, next) => {
   const ip = clientIp(req);
-  // لوحة الإدارة مسموحة دائماً من نفس الجهاز
   if (ip === '127.0.0.1' || ip === '::1' || ip === 'unknown') return next();
   if (req.path.startsWith('/api/security/')) return next();
   if (req.path === '/' || req.path === '/health') return next();
@@ -289,7 +317,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// تسجيل المحاولات الفاشلة → حظر تلقائي
 function registerFailure(ip, pathName, reason) {
   if (!ip || ip === '127.0.0.1' || ip === '::1' || ip === 'unknown') return;
   prep('INSERT INTO ip_attempts (ip, path, method, status) VALUES (?,?,?,401)')
@@ -306,6 +333,24 @@ function registerFailure(ip, pathName, reason) {
     console.log(`  [حظر تلقائي] ${ip} — ${n} محاولات فاشلة`);
   }
 }
+
+// ===================== حماية الـ API =====================
+// يُسمح لمسارات الدخول والمزامنة بالعمل مباشرة مع التطبيق الحالي، مع التحقق من المفتاح إن أُرسل
+app.use('/api', (req, res, next) => {
+  if (
+    req.path === '/login' ||
+    req.path === '/security/whoami' ||
+    req.path.startsWith('/sync/')
+  ) {
+    return next();
+  }
+
+  const providedKey = req.headers['x-api-key'];
+  if (providedKey && providedKey !== API_SECRET_KEY) {
+    return res.status(401).json({ ok: false, error: 'غير مصرح لك بالوصول (API Key غير صحيح)' });
+  }
+  next();
+});
 
 app.get('/', (req, res) => {
   res.json({
@@ -335,7 +380,6 @@ app.post('/api/login', (req, res) => {
       blocked: nowBlocked,
     });
   }
-  // نجاح: امسح محاولاته الفاشلة
   try {
     prep('DELETE FROM ip_attempts WHERE ip = ? AND status = 401').run(ip);
   } catch (_) {}
@@ -365,7 +409,6 @@ app.get('/api/stats/summary', (req, res) => {
 });
 
 // ===================== المزامنة =====================
-// GET  /api/sync/pull?since=N&device=XXX   → كل التغييرات بعد N
 app.get('/api/sync/pull', (req, res) => {
   const since = Number(req.query.since || 0);
   const device = req.query.device || null;
@@ -399,8 +442,6 @@ app.get('/api/sync/pull', (req, res) => {
   });
 });
 
-// POST /api/sync/push  → يرفع تغييرات الجوال
-// body: { device, changes: [{table, id, op, data}] }
 app.post('/api/sync/push', (req, res) => {
   const { device, changes } = req.body || {};
   if (!Array.isArray(changes)) return res.status(400).json({ ok: false, error: 'changes مطلوبة' });
@@ -416,23 +457,32 @@ app.post('/api/sync/push', (req, res) => {
           logChange(t, ch.id, 'delete', null, device);
           results.push({ table: t, id: ch.id, ok: true });
         } else {
-          const exists = prep(`SELECT id FROM ${t} WHERE id = ?`).get(ch.id);
+          const cleanData = filterValidColumns(t, ch.data || {});
+          let existing = ch.id !== undefined && ch.id !== null
+            ? prep(`SELECT id FROM ${t} WHERE id = ?`).get(ch.id)
+            : null;
+
+          if (!existing && t === 'users' && cleanData.username) {
+            existing = prep(`SELECT id FROM users WHERE username = ?`).get(String(cleanData.username).trim());
+          }
+
           let row;
-          if (exists) {
-            row = updateRow(t, ch.id, ch.data || {}, device);
+          if (existing) {
+            row = updateRow(t, existing.id, cleanData, device);
           } else {
-            // نحتفظ بنفس المعرف القادم من الجوال
-            const keys = Object.keys(ch.data || {}).filter((k) => ch.data[k] !== undefined);
+            const keys = Object.keys(cleanData).filter((k) => cleanData[k] !== undefined);
             if (keys.length === 0) continue;
-            const cols = ['id', ...keys.filter((k) => k !== 'id')];
-            const vals = cols.map((k) => (k === 'id' ? ch.id : ch.data[k]));
-            prep(
+            const hasId = ch.id !== undefined && ch.id !== null && !keys.includes('id');
+            const cols = hasId ? ['id', ...keys] : keys;
+            const vals = hasId ? [ch.id, ...keys.map((k) => cleanData[k])] : keys.map((k) => cleanData[k]);
+            const info = prep(
               `INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`
             ).run(...vals);
-            row = prep(`SELECT * FROM ${t} WHERE id = ?`).get(ch.id);
+            const targetId = hasId ? ch.id : info.lastInsertRowid;
+            row = prep(`SELECT * FROM ${t} WHERE id = ?`).get(targetId);
             logChange(t, row.id, 'upsert', row, device);
           }
-          results.push({ table: t, id: ch.id, ok: true, serverRow: row });
+          results.push({ table: t, id: ch.id ?? row?.id, ok: true, serverRow: row });
         }
       } catch (e) {
         results.push({ table: t, id: ch.id, ok: false, error: e.message });
@@ -445,13 +495,11 @@ app.post('/api/sync/push', (req, res) => {
   res.json({ ok: true, results, lastSeq: maxSeq });
 });
 
-// حالة الأجهزة
 app.get('/api/sync/devices', (req, res) => {
   res.json({ ok: true, devices: prep('SELECT * FROM devices ORDER BY last_seen DESC').all() });
 });
 
 // ===================== إدارة حظر العناوين =====================
-// كل العناوين النشطة
 app.get('/api/security/blocked', (req, res) => {
   const rows = prep(
     'SELECT * FROM ip_rules WHERE is_active = 1 ORDER BY id DESC'
@@ -459,7 +507,6 @@ app.get('/api/security/blocked', (req, res) => {
   res.json({ ok: true, rows });
 });
 
-// حظر عنوان
 app.post('/api/security/block', (req, res) => {
   const { ip, rule, reason, minutes, created_by } = req.body || {};
   if (!ip) return res.status(400).json({ ok: false, error: 'العنوان مطلوب' });
@@ -479,7 +526,6 @@ app.post('/api/security/block', (req, res) => {
   res.json({ ok: true, id: info.lastInsertRowid, expires_at: expires });
 });
 
-// فك الحظر (متاح حتى للعنوان المحظور نفسه)
 app.post('/api/security/unblock', (req, res) => {
   const { ip, id } = req.body || {};
   if (id) {
@@ -493,7 +539,6 @@ app.post('/api/security/unblock', (req, res) => {
   res.json({ ok: true });
 });
 
-// سجل المحاولات
 app.get('/api/security/attempts', (req, res) => {
   const rows = prep(
     'SELECT * FROM ip_attempts ORDER BY id DESC LIMIT 200'
@@ -504,11 +549,9 @@ app.get('/api/security/attempts', (req, res) => {
   res.json({ ok: true, rows, top: failed });
 });
 
-// عنوان هذا الجهاز (كما يراه السيرفر)
 app.get('/api/security/whoami', (req, res) => {
   res.json({ ok: true, ip: clientIp(req), blocked: !!activeRule(clientIp(req)) });
 });
-
 
 // ---- CRUD عام لكل الجداول ----
 app.get('/api/:table', (req, res) => {
@@ -517,7 +560,7 @@ app.get('/api/:table', (req, res) => {
   const q = req.query.q;
   let rows;
   if (q) {
-    rows = prep(`SELECT * FROM ${t} WHERE CAST(${t}.rowid AS TEXT) LIKE ? OR ${t}.* LIKE ? ORDER BY id DESC`).all(`%${q}%`, `%${q}%`);
+    rows = prep(`SELECT * FROM ${t} WHERE CAST(id AS TEXT) LIKE ? ORDER BY id DESC`).all(`%${q}%`);
   } else {
     rows = prep(`SELECT * FROM ${t} ORDER BY id DESC`).all();
   }
@@ -533,20 +576,22 @@ app.get('/api/:table/:id', (req, res) => {
 });
 
 function insertRow(t, body, origin) {
-  const keys = Object.keys(body).filter((k) => k !== 'id' && body[k] !== undefined);
+  const cleanBody = filterValidColumns(t, body);
+  const keys = Object.keys(cleanBody).filter((k) => k !== 'id');
   if (keys.length === 0) return null;
   const sql = `INSERT INTO ${t} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`;
-  const info = prep(sql).run(...keys.map((k) => body[k]));
+  const info = prep(sql).run(...keys.map((k) => cleanBody[k]));
   const row = prep(`SELECT * FROM ${t} WHERE id = ?`).get(info.lastInsertRowid);
   logChange(t, row.id, 'upsert', row, origin);
   return row;
 }
 
 function updateRow(t, id, body, origin) {
-  const keys = Object.keys(body).filter((k) => k !== 'id' && body[k] !== undefined);
+  const cleanBody = filterValidColumns(t, body);
+  const keys = Object.keys(cleanBody).filter((k) => k !== 'id');
   if (keys.length === 0) return null;
   const sql = `UPDATE ${t} SET ${keys.map((k) => `${k}=?`).join(',')} WHERE id = ?`;
-  prep(sql).run(...keys.map((k) => body[k]), id);
+  prep(sql).run(...keys.map((k) => cleanBody[k]), id);
   const row = prep(`SELECT * FROM ${t} WHERE id = ?`).get(id);
   if (row) logChange(t, row.id, 'upsert', row, origin);
   return row;
