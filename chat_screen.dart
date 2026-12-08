@@ -1,15 +1,12 @@
-// chat_screen.dart — نظام المحادثات والاتصال المتكامل (واجهة متقدمة بنمط واتساب عمر)
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../auth.dart'; // ✅ تم إضافته للوصول إلى بيانات المستخدم الحالي
+import '../auth.dart';
 import '../db.dart';
 import '../settings.dart';
 import '../theme.dart';
@@ -122,7 +119,7 @@ class _ChatScreenState extends State<ChatScreen> {
     '🤝', '😊', '😜', '🤔', '😅', '🙌', '💯', '🎉', '📞', '🔒',
   ];
 
-  static const List<Map<String, String>> _stickers = [
+  static const List> _stickers = [
     {'emoji': '⚡', 'label': 'نت سريع'},
     {'emoji': '📶', 'label': 'إشارة ممتازة'},
     {'emoji': '💳', 'label': 'تم السداد'},
@@ -135,46 +132,95 @@ class _ChatScreenState extends State<ChatScreen> {
 
   final _msgCtrl = TextEditingController();
   final _msgScroll = ScrollController();
-  final _random = Random();
 
   List<RowMap> _contacts = [];
   List<RowMap> _messages = [];
   final Map<String, int> _unreadMap = {};
   final Map<String, bool> _onlineMap = {};
+  final Map<String, String> _lastSeenMap = {};
 
   bool _loading = true;
   String _q = '';
-  String _roleFilter = 'all'; // all | staff | sub
+  String _roleFilter = 'all';
   String _serverUrl = '';
+
+  // إعدادات خاصة بكل مستخدم
   String _selectedThemeId = 'omar_emerald';
   bool _showWallpaperPattern = true;
+  bool _notifyMessages = true;
+  bool _notifyCalls = true;
+  bool _showLastSeen = true;
+  bool _showReadReceipts = true;
+  bool _allowDeleteForEveryone = false;
+  bool _allowCustomAvatar = true;
+  bool _allowCustomTheme = true;
+  String _myCustomAvatarPath = '';
+
   bool _showEmojiPanel = false;
-  int _panelTab = 0; // 0 = emoji, 1 = stickers
+  int _panelTab = 0;
 
   RowMap? _activeContact;
   bool _peerTyping = false;
+
+  // حالة التسجيل الصوتي
   bool _isRecording = false;
+  bool _isPaused = false;
   int _recordSeconds = 0;
+  String _pendingAudioPath = '';
   Timer? _recordTimer;
   Timer? _pollTimer;
 
+  // حالة المكالمة الصوتية
   bool _inCall = false;
   bool _isMuted = false;
   bool _isSpeakerOn = true;
   int _callSeconds = 0;
-  String _callStatus = 'جاري الاتصال الصوتي المباشر...';
+  String _callStatus = 'جاري تهيئة الاتصال الصوتي...';
   Timer? _callTimer;
+
+  int get _myId => ((Auth.currentUser?['id'] as num?)?.toInt() ?? 1);
+
+  String get _myRole => (Auth.currentUser?['role'] ?? 'user').toString().toLowerCase();
+
+  String get _myKind {
+    final explicitKind = (Auth.currentUser?['kind'] ?? '').toString().toLowerCase().trim();
+    if (explicitKind == 'sub' || explicitKind == 'subscriber') return 'sub';
+    if (explicitKind == 'staff' || explicitKind == 'admin' || explicitKind == 'user') return 'staff';
+    if (_myRole == 'subscriber' || _myRole == 'sub' || _myRole == 'client') return 'sub';
+    return 'staff';
+  }
+
+  String get _myKey => '$_myKind:$_myId';
+
+  String get _myName =>
+      (Auth.currentUser?['full_name'] ?? Auth.currentUser?['username'] ?? 'مستخدم').toString();
+
+  bool get _isAdmin =>
+      _myRole == 'admin' || _myRole == 'manager' || _myRole == 'superadmin';
 
   _ChatThemePreset get _chatTheme => _presets.firstWhere(
         (p) => p.id == _selectedThemeId,
         orElse: () => _presets.first,
       );
 
+  int _toInt(Object? val, {int fallback = 0}) {
+    if (val is int) return val;
+    if (val is num) return val.toInt();
+    return int.tryParse((val ?? '').toString()) ?? fallback;
+  }
+
+  String _cleanBaseUrl() {
+    if (_serverUrl.isEmpty) return '';
+    return _serverUrl.endsWith('/')
+        ? _serverUrl.substring(0, _serverUrl.length - 1)
+        : _serverUrl;
+  }
+
   @override
   void initState() {
     super.initState();
     _initDbAndLoad();
-    _pollTimer = Timer.periodic(const Duration(seconds: 4), (_) => _pollUpdates());
+    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) => _pollUpdates());
   }
 
   @override
@@ -187,40 +233,74 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  String _userPrefKey(String key) => 'chat_u_${_myKind}_${_myId}_$key';
+
   Future<void> _initDbAndLoad() async {
     await Settings.loadAll();
     _serverUrl = Settings.get('server_url', Settings.get('api_url', '')).trim();
-    final savedTheme = Settings.get('chat_theme_id', 'omar_emerald').trim();
-    if (_presets.any((p) => p.id == savedTheme)) {
-      _selectedThemeId = savedTheme;
-    }
-    _showWallpaperPattern = Settings.getBool('chat_wallpaper_pattern', def: true);
+    _loadUserPreferences();
 
     final db = Db.instance.db;
     await db.execute('''
       CREATE TABLE IF NOT EXISTS local_chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        server_msg_id INTEGER DEFAULT 0,
         peer_key TEXT NOT NULL,
         sender_is_me INTEGER DEFAULT 1,
         message_type TEXT DEFAULT 'text',
         message TEXT DEFAULT '',
         file_path TEXT DEFAULT '',
+        is_delivered INTEGER DEFAULT 0,
         is_read INTEGER DEFAULT 0,
+        deleted_for_me INTEGER DEFAULT 0,
+        deleted_for_everyone INTEGER DEFAULT 0,
         created_at TEXT DEFAULT ''
       )
     ''');
 
+    for (final colDef in [
+      'server_msg_id INTEGER DEFAULT 0',
+      'is_delivered INTEGER DEFAULT 0',
+      'deleted_for_me INTEGER DEFAULT 0',
+      'deleted_for_everyone INTEGER DEFAULT 0',
+    ]) {
+      try {
+        await db.execute('ALTER TABLE local_chat_messages ADD COLUMN $colDef');
+      } catch (_) {}
+    }
+
     await _loadContacts();
   }
 
-  Future<void> _saveChatTheme(String themeId) async {
-    setState(() => _selectedThemeId = themeId);
-    await Settings.set('chat_theme_id', themeId);
+  void _loadUserPreferences() {
+    final savedTheme = Settings.get(_userPrefKey('theme_id'), 'omar_emerald').trim();
+    if (_presets.any((p) => p.id == savedTheme)) {
+      _selectedThemeId = savedTheme;
+    }
+    _showWallpaperPattern = Settings.getBool(_userPrefKey('wallpaper_pattern'), def: true);
+    _notifyMessages = Settings.getBool(_userPrefKey('notify_messages'), def: true);
+    _notifyCalls = Settings.getBool(_userPrefKey('notify_calls'), def: true);
+    _showLastSeen = Settings.getBool(_userPrefKey('show_last_seen'), def: true);
+    _showReadReceipts = Settings.getBool(_userPrefKey('show_read_receipts'), def: true);
+    _myCustomAvatarPath = Settings.get(_userPrefKey('avatar_path'), '').trim();
+
+    _allowDeleteForEveryone =
+        _isAdmin || Settings.getBool(_userPrefKey('perm_del_everyone'), def: false);
+    _allowCustomAvatar = _isAdmin || Settings.getBool(_userPrefKey('perm_avatar'), def: true);
+    _allowCustomTheme = _isAdmin || Settings.getBool(_userPrefKey('perm_theme'), def: true);
   }
 
-  Future<void> _toggleWallpaperPattern(bool val) async {
-    setState(() => _showWallpaperPattern = val);
-    await Settings.set('chat_wallpaper_pattern', val ? '1' : '0');
+  Future<void> _saveUserPreferences() async {
+    await Settings.set(_userPrefKey('theme_id'), _selectedThemeId);
+    await Settings.set(_userPrefKey('wallpaper_pattern'), _showWallpaperPattern ? '1' : '0');
+    await Settings.set(_userPrefKey('notify_messages'), _notifyMessages ? '1' : '0');
+    await Settings.set(_userPrefKey('notify_calls'), _notifyCalls ? '1' : '0');
+    await Settings.set(_userPrefKey('show_last_seen'), _showLastSeen ? '1' : '0');
+    await Settings.set(_userPrefKey('show_read_receipts'), _showReadReceipts ? '1' : '0');
+    await Settings.set(_userPrefKey('avatar_path'), _myCustomAvatarPath);
+    await Settings.set(_userPrefKey('perm_del_everyone'), _allowDeleteForEveryone ? '1' : '0');
+    await Settings.set(_userPrefKey('perm_avatar'), _allowCustomAvatar ? '1' : '0');
+    await Settings.set(_userPrefKey('perm_theme'), _allowCustomTheme ? '1' : '0');
   }
 
   String _contactKey(RowMap c) {
@@ -241,42 +321,50 @@ class _ChatScreenState extends State<ChatScreen> {
       list.add(item);
     }
 
-    // 1) جلب جميع المستخدمين / الموظفين من جدول users وجدول admins
     for (final table in ['users', 'admins']) {
       try {
         final rows = await db.query(table, orderBy: 'id ASC');
         for (final u in rows) {
+          final uid = _toInt(u['id']);
           final name = (u['full_name'] ?? u['name'] ?? u['username'] ?? '').toString().trim();
           if (name.isEmpty) continue;
           final role = (u['role'] ?? '').toString().trim();
+          final customAv = (_myKind == 'staff' && uid == _myId && _myCustomAvatarPath.isNotEmpty)
+              ? _myCustomAvatarPath
+              : (u['avatar'] ?? u['photo'] ?? '').toString();
           addContact({
             'id': u['id'],
             'kind': 'staff',
             'name': name,
             'phone': (u['phone'] ?? u['phone_number'] ?? '').toString(),
-            'avatar': (u['avatar'] ?? u['photo'] ?? '').toString(),
+            'avatar': customAv,
+            'last_seen': (u['last_seen'] ?? u['updated_at'] ?? u['created_at'] ?? '').toString(),
             'subtitle': role.isNotEmpty ? 'مستخدم ($role)' : 'مستخدم / إدارة',
-            'is_online': ((u['is_online'] ?? u['online'] ?? 0) as num?)?.toInt() == 1,
+            'is_online': _toInt(u['is_online'] ?? u['online']) == 1,
           });
         }
       } catch (_) {}
     }
 
-    // 2) جلب المشتركين
     try {
       final subs = await db.query('subscribers', orderBy: 'id DESC');
       for (final s in subs) {
+        final sid = _toInt(s['id']);
         final name = (s['full_name'] ?? s['name'] ?? '').toString().trim();
         if (name.isEmpty) continue;
         final phone = (s['phone_number'] ?? s['phone'] ?? '').toString();
+        final customAv = (_myKind == 'sub' && sid == _myId && _myCustomAvatarPath.isNotEmpty)
+            ? _myCustomAvatarPath
+            : (s['avatar'] ?? s['photo'] ?? '').toString();
         addContact({
           'id': s['id'],
           'kind': 'sub',
           'name': name,
           'phone': phone,
-          'avatar': (s['avatar'] ?? s['photo'] ?? '').toString(),
+          'avatar': customAv,
+          'last_seen': (s['last_seen'] ?? s['updated_at'] ?? '').toString(),
           'subtitle': phone.isNotEmpty ? 'مشترك • $phone' : 'مشترك',
-          'is_online': ((s['is_online'] ?? s['online'] ?? 0) as num?)?.toInt() == 1,
+          'is_online': _toInt(s['is_online'] ?? s['online']) == 1,
         });
       }
     } catch (_) {}
@@ -285,12 +373,15 @@ class _ChatScreenState extends State<ChatScreen> {
       final k = _contactKey(list[i]);
       final explicitOnline = list[i]['is_online'] == true;
       _onlineMap[k] = explicitOnline || (list[i]['kind'] == 'staff' && i == 0);
+      final rawLastSeen = (list[i]['last_seen'] ?? '').toString().trim();
+      _lastSeenMap[k] = rawLastSeen.isNotEmpty ? rawLastSeen : 'منذ قليل';
+
       try {
         final unreadRows = await db.rawQuery(
-          'SELECT COUNT(*) AS c FROM local_chat_messages WHERE peer_key = ? AND sender_is_me = 0 AND is_read = 0',
+          'SELECT COUNT(*) AS c FROM local_chat_messages WHERE peer_key = ? AND sender_is_me = 0 AND is_read = 0 AND deleted_for_me = 0 AND deleted_for_everyone = 0',
           [k],
         );
-        _unreadMap[k] = (unreadRows.first['c'] as num?)?.toInt() ?? 0;
+        _unreadMap[k] = _toInt(unreadRows.first['c']);
       } catch (_) {
         _unreadMap[k] = 0;
       }
@@ -304,8 +395,9 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _pollUpdates() async {
-    if (_activeContact == null) return;
-    await _syncRemoteMessagesIfConfigured(_activeContact!);
+    if (_activeContact != null) {
+      await _syncRemoteMessagesIfConfigured(_activeContact!);
+    }
   }
 
   Future<void> _openChat(RowMap contact) async {
@@ -320,7 +412,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       await Db.instance.db.update(
         'local_chat_messages',
-        {'is_read': 1},
+        {'is_read': 1, 'is_delivered': 1},
         where: 'peer_key = ? AND sender_is_me = 0',
         whereArgs: [key],
       );
@@ -334,16 +426,12 @@ class _ChatScreenState extends State<ChatScreen> {
     final key = _contactKey(contact);
     final rows = await Db.instance.db.query(
       'local_chat_messages',
-      where: 'peer_key = ?',
+      where: 'peer_key = ? AND deleted_for_me = 0',
       whereArgs: [key],
       orderBy: 'id ASC',
     );
     if (!mounted) return;
-    
-    // تحديث القائمة فقط إذا كان هناك تغيير
-    if (rows.length != _messages.length) {
-       setState(() => _messages = rows);
-    }
+    setState(() => _messages = rows);
 
     if (scrollBottom) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -354,17 +442,26 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // ✅ تعديل: جلب الرسائل من سيرفر Node.js
   Future<void> _syncRemoteMessagesIfConfigured(RowMap contact) async {
-    if (_serverUrl.isEmpty) return;
+    final base = _cleanBaseUrl();
+    if (base.isEmpty) return;
     final peerKey = _contactKey(contact);
     if (peerKey.isEmpty) return;
 
-    final myId = Auth.currentUser?['id'] ?? 1;
-    final myKey = 'staff:$myId';
+    final db = Db.instance.db;
+    final localRows = await db.query(
+      'local_chat_messages',
+      columns: ['server_msg_id'],
+      where: 'peer_key = ? AND server_msg_id > 0',
+      whereArgs: [peerKey],
+      orderBy: 'server_msg_id DESC',
+      limit: 1,
+    );
+    final lastSrvId = localRows.isNotEmpty ? _toInt(localRows.first['server_msg_id']) : 0;
 
-    final base = _serverUrl.endsWith('/') ? _serverUrl.substring(0, _serverUrl.length - 1) : _serverUrl;
-    final uri = Uri.tryParse('$base/api/chat/messages?peer_key=$peerKey&me_key=$myKey');
+    final uri = Uri.tryParse(
+      '$base/api/chat/messages?peer_key=${Uri.encodeComponent(peerKey)}&me_key=${Uri.encodeComponent(_myKey)}&after_id=$lastSrvId',
+    );
     if (uri == null) return;
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
@@ -373,40 +470,75 @@ class _ChatScreenState extends State<ChatScreen> {
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       final decoded = jsonDecode(body);
-      
+
       if (decoded is Map && decoded['ok'] == true && decoded['messages'] is List) {
         final messages = decoded['messages'] as List;
-        final db = Db.instance.db;
         bool hasNew = false;
-        
+
         for (final m in messages) {
           if (m is! Map) continue;
+          final srvId = _toInt(m['id']);
           final txt = (m['message'] ?? '').toString();
           final createdAt = (m['created_at'] ?? DateTime.now().toIso8601String()).toString();
           final mType = (m['message_type'] ?? 'text').toString();
           final fPath = (m['file_path'] ?? '').toString();
-          final isMe = m['sender_key']?.toString() == myKey;
-          
-          // التحقق من وجود الرسالة مسبقاً لتجنب التكرار
-          final exists = await db.query(
-            'local_chat_messages',
-            where: 'peer_key = ? AND message = ? AND created_at = ?',
-            whereArgs: [peerKey, txt, createdAt],
-            limit: 1,
-          );
+          final isMe = m['sender_key']?.toString() == _myKey;
+          final srvRead = _toInt(m['is_read']);
+          final srvDeletedEveryone = _toInt(m['deleted_for_everyone']) == 1;
+
+          final exists = srvId > 0
+              ? await db.query(
+                  'local_chat_messages',
+                  where: 'server_msg_id = ?',
+                  whereArgs: [srvId],
+                  limit: 1,
+                )
+              : await db.query(
+                  'local_chat_messages',
+                  where: 'peer_key = ? AND message = ? AND created_at = ?',
+                  whereArgs: [peerKey, txt, createdAt],
+                  limit: 1,
+                );
+
           if (exists.isEmpty) {
             await db.insert('local_chat_messages', {
+              'server_msg_id': srvId,
               'peer_key': peerKey,
               'sender_is_me': isMe ? 1 : 0,
               'message_type': mType,
-              'message': txt,
-              'file_path': fPath,
-              'is_read': isMe ? 1 : 0, // إذا كانت قادمة من الطرف الآخر تصبح غير مقروءة
+              'message': srvDeletedEveryone ? '🚫 تم حذف هذه الرسالة' : txt,
+              'file_path': srvDeletedEveryone ? '' : fPath,
+              'is_delivered': 1,
+              'is_read': isMe ? srvRead : 0,
+              'deleted_for_me': 0,
+              'deleted_for_everyone': srvDeletedEveryone ? 1 : 0,
               'created_at': createdAt,
             });
             hasNew = true;
+
+            if (!isMe && !srvDeletedEveryone && _notifyMessages && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('رسالة جديدة من ${contact['name']}: $txt')),
+              );
+            }
+          } else if (srvDeletedEveryone) {
+            final rowId = _toInt(exists.first['id']);
+            if (_toInt(exists.first['deleted_for_everyone']) != 1) {
+              await db.update(
+                'local_chat_messages',
+                {
+                  'deleted_for_everyone': 1,
+                  'message': '🚫 تم حذف هذه الرسالة',
+                  'file_path': '',
+                },
+                where: 'id = ?',
+                whereArgs: [rowId],
+              );
+              hasNew = true;
+            }
           }
         }
+
         if (hasNew) {
           await _loadMessagesFor(contact, scrollBottom: true);
         }
@@ -417,41 +549,41 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  // ✅ تعديل: إرسال الرسائل إلى سيرفر Node.js
-  Future<void> _postToBackend(Map<String, String> fields) async {
-    if (_serverUrl.isEmpty) return;
-    final base = _serverUrl.endsWith('/') ? _serverUrl.substring(0, _serverUrl.length - 1) : _serverUrl;
-    final uri = Uri.tryParse('$base/api/chat/send');
-    if (uri == null) return;
+  Future?> _postToBackend(
+    String path,
+    Map<String, dynamic> payload,
+  ) async {
+    final base = _cleanBaseUrl();
+    if (base.isEmpty) return null;
+    final uri = Uri.tryParse('$base$path');
+    if (uri == null) return null;
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
-      
-      final myId = Auth.currentUser?['id'] ?? 1;
-      final senderKey = 'staff:$myId'; 
-      final senderName = Auth.currentUser?['full_name'] ?? 'مستخدم';
-
-      final body = jsonEncode({
-        'sender_key': senderKey,
-        'receiver_key': fields['receiver_key'],
-        'sender_name': senderName,
-        'message_type': fields['message_type'] ?? 'text',
-        'message': fields['message'] ?? '',
-        'file_path': fields['file_path'] ?? '',
-      });
-      
-      req.write(body);
+      req.write(jsonEncode({
+        'sender_key': _myKey,
+        'sender_name': _myName,
+        ...payload,
+      }));
       final res = await req.close();
-      await res.drain();
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final decoded = jsonDecode(body);
+      return decoded is Map<String, dynamic> ? decoded : {'ok': true};
     } catch (_) {
+      return null;
     } finally {
       client.close();
     }
   }
 
-  Future<void> _sendMessage({String? overrideText, String type = 'text', String filePath = ''}) async {
+  Future<void> _sendMessage({
+    String? overrideText,
+    String type = 'text',
+    String filePath = '',
+  }) async {
     final contact = _activeContact;
     if (contact == null) return;
     final text = (overrideText ?? _msgCtrl.text).trim();
@@ -460,33 +592,108 @@ class _ChatScreenState extends State<ChatScreen> {
     if (overrideText == null && type == 'text') _msgCtrl.clear();
     final now = DateTime.now().toIso8601String();
     final key = _contactKey(contact);
+    final displayText = text.isNotEmpty
+        ? text
+        : (type == 'image'
+            ? '🖼️ صورة مرفقة'
+            : '📎 مرفق: ${filePath.split(Platform.pathSeparator).last}');
 
-    await Db.instance.db.insert('local_chat_messages', {
+    final localId = await Db.instance.db.insert('local_chat_messages', {
+      'server_msg_id': 0,
       'peer_key': key,
       'sender_is_me': 1,
       'message_type': type,
-      'message': text.isNotEmpty ? text : filePath.split(Platform.pathSeparator).last,
+      'message': displayText,
       'file_path': filePath,
+      'is_delivered': 0,
       'is_read': 0,
+      'deleted_for_me': 0,
+      'deleted_for_everyone': 0,
       'created_at': now,
     });
 
     await _loadMessagesFor(contact, scrollBottom: true);
 
-    // ✅ إرسال للـ Backend بالمسار الجديد
-    unawaited(_postToBackend({
+    final resp = await _postToBackend('/api/chat/send', {
       'receiver_key': key,
       'message_type': type,
       'file_path': filePath,
-      'message': text,
-    }));
+      'message': displayText,
+      'created_at': now,
+    });
+
+    if (resp != null && resp['ok'] != false) {
+      final srvId = _toInt(resp['id'] ?? resp['message_id']);
+      await Db.instance.db.update(
+        'local_chat_messages',
+        {
+          'is_delivered': 1,
+          if (srvId > 0) 'server_msg_id': srvId,
+        },
+        where: 'id = ?',
+        whereArgs: [localId],
+      );
+      await _loadMessagesFor(contact, scrollBottom: false);
+    }
+  }
+
+  Future<void> _pickAndSendAttachment({required bool imagesOnly}) async {
+    if (_activeContact == null) return;
+    final nameCtrl = TextEditingController();
+    final captionCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        backgroundColor: C.card,
+        title: Text(
+          imagesOnly ? 'إرفاق صورة' : 'إرفاق مستند / ملف',
+          style: const TextStyle(fontSize: 14),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtrl,
+              textDirection: TextDirection.ltr,
+              decoration: InputDecoration(
+                hintText: imagesOnly
+                    ? 'اسم ملف الصورة (مثال: photo.jpg)'
+                    : 'اسم المستند (مثال: report.pdf)',
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: captionCtrl,
+              decoration: const InputDecoration(hintText: 'تعليق مع المرفق (اختياري)...'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('إلغاء')),
+          ElevatedButton(
+            onPressed: () {
+              final fName = nameCtrl.text.trim().isEmpty
+                  ? (imagesOnly ? 'attachment_image.jpg' : 'attachment_document.pdf')
+                  : nameCtrl.text.trim();
+              final cap = captionCtrl.text.trim();
+              Navigator.pop(dCtx);
+              _sendMessage(
+                overrideText: cap.isNotEmpty ? '$cap — $fName' : fName,
+                type: imagesOnly ? 'image' : 'file',
+                filePath: 'attachments/$fName',
+              );
+            },
+            child: const Text('إرفاق وإرسال'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    captionCtrl.dispose();
   }
 
   void _openAttachmentsSheet() {
     if (_activeContact == null) return;
-    final pathCtrl = TextEditingController();
-    final captionCtrl = TextEditingController();
-
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF0F172A),
@@ -499,8 +706,10 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('إرسال مرفقات وبطاقات سريعة',
-                  style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: Colors.white)),
+              const Text(
+                'إرسال مرفقات وبطاقات سريعة',
+                style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: Colors.white),
+              ),
               const SizedBox(height: 14),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -508,80 +717,19 @@ class _ChatScreenState extends State<ChatScreen> {
                   _attachActionTile(
                     icon: Icons.image_rounded,
                     color: const Color(0xFF8B5CF6),
-                    label: 'صورة / ملف',
+                    label: 'صورة مرفقة',
                     onTap: () {
                       Navigator.pop(ctx);
-                      showDialog<void>(
-                        context: context,
-                        builder: (dCtx) => AlertDialog(
-                          backgroundColor: C.card,
-                          title: const Text('إرفاق صورة أو ملف', style: TextStyle(fontSize: 14)),
-                          content: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextField(
-                                controller: pathCtrl,
-                                textDirection: TextDirection.ltr,
-                                decoration: const InputDecoration(
-                                  hintText: 'مسار الملف أو اسم المرفق (مثال: invoice.pdf)',
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              TextField(
-                                controller: captionCtrl,
-                                decoration: const InputDecoration(hintText: 'تعليق اختياري...'),
-                              ),
-                            ],
-                          ),
-                          actions: [
-                            TextButton(
-                                onPressed: () {
-                                  Navigator.pop(dCtx);
-                                  pathCtrl.dispose();
-                                  captionCtrl.dispose();
-                                },
-                                child: const Text('إلغاء')),
-                            ElevatedButton(
-                              onPressed: () {
-                                final p = pathCtrl.text.trim();
-                                final cap = captionCtrl.text.trim();
-                                Navigator.pop(dCtx);
-                                if (p.isEmpty && cap.isEmpty) {
-                                  pathCtrl.dispose();
-                                  captionCtrl.dispose();
-                                  return;
-                                }
-                                final isImg = p.toLowerCase().endsWith('.png') ||
-                                    p.toLowerCase().endsWith('.jpg') ||
-                                    p.toLowerCase().endsWith('.jpeg') ||
-                                    p.toLowerCase().endsWith('.webp');
-                                _sendMessage(
-                                  overrideText: cap.isNotEmpty
-                                      ? '$cap (${p.isNotEmpty ? p.split(Platform.pathSeparator).last : 'مرفق'})'
-                                      : 'مرفق: ${p.split(Platform.pathSeparator).last}',
-                                  type: isImg ? 'image' : 'file',
-                                  filePath: p,
-                                );
-                                pathCtrl.dispose();
-                                captionCtrl.dispose();
-                              },
-                              child: const Text('إرسال'),
-                            ),
-                          ],
-                        ),
-                      );
+                      _pickAndSendAttachment(imagesOnly: true);
                     },
                   ),
                   _attachActionTile(
-                    icon: Icons.location_on_rounded,
-                    color: const Color(0xFF10B981),
-                    label: 'الموقع',
+                    icon: Icons.description_rounded,
+                    color: const Color(0xFF3B82F6),
+                    label: 'مستند مرفق',
                     onTap: () {
                       Navigator.pop(ctx);
-                      _sendMessage(
-                        overrideText: '📍 موقع العميل / نقطة التغطية: تم إرسال الإحداثيات',
-                        type: 'location',
-                      );
+                      _pickAndSendAttachment(imagesOnly: false);
                     },
                   ),
                   _attachActionTile(
@@ -640,6 +788,67 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  void _toggleVoiceRecording() {
+    if (_activeContact == null) return;
+    if (!_isRecording) {
+      setState(() {
+        _isRecording = true;
+        _isPaused = false;
+        _recordSeconds = 0;
+        _pendingAudioPath = '';
+        _showEmojiPanel = false;
+      });
+      _recordTimer?.cancel();
+      _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        if (!_isPaused) {
+          setState(() => _recordSeconds++);
+        }
+      });
+    } else {
+      setState(() => _isPaused = !_isPaused);
+    }
+  }
+
+  void _cancelVoiceRecording() {
+    _recordTimer?.cancel();
+    setState(() {
+      _isRecording = false;
+      _isPaused = false;
+      _recordSeconds = 0;
+      _pendingAudioPath = '';
+    });
+  }
+
+  Future<void> _sendRecordedAudio() async {
+    _recordTimer?.cancel();
+    final dur = _recordSeconds;
+    setState(() {
+      _isRecording = false;
+      _isPaused = false;
+      _recordSeconds = 0;
+    });
+    if (dur < 1) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('سجّل ثانية واحدة على الأقل قبل الإرسال.')),
+      );
+      return;
+    }
+    final mm = (dur ~/ 60).toString().padLeft(2, '0');
+    final ss = (dur % 60).toString().padLeft(2, '0');
+    final audioFile = _pendingAudioPath.isNotEmpty
+        ? _pendingAudioPath
+        : 'voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+    _pendingAudioPath = '';
+
+    await _sendMessage(
+      overrideText: '🎙️ تسجيل صوتي ($mm:$ss)',
+      type: 'audio',
+      filePath: audioFile,
+    );
+  }
+
   void _openChatSettingsSheet() {
     showModalBottomSheet<void>(
       context: context,
@@ -650,7 +859,7 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -658,86 +867,239 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 Row(
                   children: [
-                    Icon(Icons.palette_rounded, color: _chatTheme.accent),
+                    Icon(Icons.settings_rounded, color: _chatTheme.accent),
                     const SizedBox(width: 8),
-                    const Text(
-                      'إعدادات وخصائص وألوان المحادثة (نمط واتساب عمر)',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white),
+                    Expanded(
+                      child: Text(
+                        'إعدادات المحادثة والصلاحيات ($_myName${_isAdmin ? " • مدير النظام" : ""})',
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 14),
-                const Text('اختر لون وثيم المحادثة:',
-                    style: TextStyle(fontSize: 12, color: Colors.white70, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: _presets.map((preset) {
-                    final active = preset.id == _selectedThemeId;
-                    return InkWell(
-                      onTap: () async {
-                        await _saveChatTheme(preset.id);
-                        setSheetState(() {});
-                      },
-                      borderRadius: BorderRadius.circular(14),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                        decoration: BoxDecoration(
-                          color: active ? preset.primary.withValues(alpha: 0.28) : const Color(0xFF1E293B),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: active ? preset.accent : Colors.white12,
-                            width: active ? 2 : 1,
+                const SizedBox(height: 12),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: CircleAvatar(
+                    backgroundColor: _chatTheme.primary.withValues(alpha: 0.25),
+                    child: Icon(Icons.account_circle_rounded, color: _chatTheme.accent),
+                  ),
+                  title: const Text(
+                    'صورة أيقونة المستخدم في المحادثة',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: Text(
+                    _allowCustomAvatar
+                        ? (_myCustomAvatarPath.isEmpty
+                            ? 'افتراضية — اضغط لتعيين مسار/صورة'
+                            : _myCustomAvatarPath)
+                        : 'غير متاح لهذا الحساب',
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white60),
+                  ),
+                  onTap: !_allowCustomAvatar
+                      ? null
+                      : () async {
+                          final avCtrl = TextEditingController(text: _myCustomAvatarPath);
+                          await showDialog<void>(
+                            context: ctx,
+                            builder: (dCtx) => AlertDialog(
+                              backgroundColor: C.card,
+                              title: const Text('تعيين صورة الأيقونة', style: TextStyle(fontSize: 14)),
+                              content: TextField(
+                                controller: avCtrl,
+                                textDirection: TextDirection.ltr,
+                                decoration: const InputDecoration(hintText: 'مسار الصورة أو رابطها...'),
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(dCtx),
+                                  child: const Text('إلغاء'),
+                                ),
+                                ElevatedButton(
+                                  onPressed: () async {
+                                    _myCustomAvatarPath = avCtrl.text.trim();
+                                    await _saveUserPreferences();
+                                    if (dCtx.mounted) Navigator.pop(dCtx);
+                                  },
+                                  child: const Text('حفظ'),
+                                ),
+                              ],
+                            ),
+                          );
+                          avCtrl.dispose();
+                          setSheetState(() {});
+                          await _loadContacts();
+                        },
+                ),
+                if (_allowCustomTheme) ...[
+                  const SizedBox(height: 8),
+                  const Text(
+                    'ألوان وثيم المحادثة:',
+                    style: TextStyle(fontSize: 12, color: Colors.white70, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _presets.map((preset) {
+                      final active = preset.id == _selectedThemeId;
+                      return InkWell(
+                        onTap: () async {
+                          _selectedThemeId = preset.id;
+                          await _saveUserPreferences();
+                          setState(() {});
+                          setSheetState(() {});
+                        },
+                        borderRadius: BorderRadius.circular(14),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: active
+                                ? preset.primary.withValues(alpha: 0.3)
+                                : const Color(0xFF1E293B),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: active ? preset.accent : Colors.white12,
+                              width: active ? 2 : 1,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircleAvatar(radius: 7, backgroundColor: preset.accent),
+                              const SizedBox(width: 6),
+                              Text(preset.name, style: const TextStyle(fontSize: 11, color: Colors.white)),
+                            ],
                           ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            CircleAvatar(radius: 8, backgroundColor: preset.accent),
-                            const SizedBox(width: 7),
-                            Text(
-                              preset.name,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: active ? FontWeight.bold : FontWeight.normal,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  }).toList(),
+                      );
+                    }).toList(),
+                  ),
+                ],
+                const Divider(color: Colors.white12, height: 20),
+                const Text(
+                  'الإشعارات والظهور:',
+                  style: TextStyle(fontSize: 12, color: Colors.white70, fontWeight: FontWeight.bold),
                 ),
-                const SizedBox(height: 14),
                 SwitchListTile(
-                  value: _showWallpaperPattern,
+                  dense: true,
+                  value: _notifyMessages,
                   activeThumbColor: _chatTheme.accent,
-                  title: const Text('خلفية المحادثة المخصصة', style: TextStyle(fontSize: 12.5)),
-                  subtitle: const Text('تفعيل التدرج والنمط اللوني لخلفية الدردشة', style: TextStyle(fontSize: 10.5)),
+                  title: const Text('إشعارات الرسائل الواردة', style: TextStyle(fontSize: 12)),
                   onChanged: (v) async {
-                    await _toggleWallpaperPattern(v);
+                    _notifyMessages = v;
+                    await _saveUserPreferences();
                     setSheetState(() {});
                   },
                 ),
-                ListTile(
-                  leading: Icon(Icons.emoji_emotions_rounded, color: _chatTheme.accent),
-                  title: const Text('إيموجي وملصقات سريعة', style: TextStyle(fontSize: 12.5)),
-                  subtitle: const Text('فتح لوحة الإيموجي والملصقات أسفل الشاشة', style: TextStyle(fontSize: 10.5)),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    setState(() => _showEmojiPanel = true);
+                SwitchListTile(
+                  dense: true,
+                  value: _notifyCalls,
+                  activeThumbColor: _chatTheme.accent,
+                  title: const Text('إشعارات المكالمات الواردة', style: TextStyle(fontSize: 12)),
+                  onChanged: (v) async {
+                    _notifyCalls = v;
+                    await _saveUserPreferences();
+                    setSheetState(() {});
                   },
                 ),
+                SwitchListTile(
+                  dense: true,
+                  value: _showLastSeen,
+                  activeThumbColor: _chatTheme.accent,
+                  title: const Text('إظهار آخر ظهور للمستخدمين', style: TextStyle(fontSize: 12)),
+                  onChanged: (v) async {
+                    _showLastSeen = v;
+                    await _saveUserPreferences();
+                    setState(() {});
+                    setSheetState(() {});
+                  },
+                ),
+                SwitchListTile(
+                  dense: true,
+                  value: _showReadReceipts,
+                  activeThumbColor: _chatTheme.accent,
+                  title: const Text('إشارات الاستلام والقراءة (✓✓)', style: TextStyle(fontSize: 12)),
+                  onChanged: (v) async {
+                    _showReadReceipts = v;
+                    await _saveUserPreferences();
+                    setState(() {});
+                    setSheetState(() {});
+                  },
+                ),
+                SwitchListTile(
+                  dense: true,
+                  value: _showWallpaperPattern,
+                  activeThumbColor: _chatTheme.accent,
+                  title: const Text('خلفية المحادثة المخصصة', style: TextStyle(fontSize: 12)),
+                  onChanged: (v) async {
+                    _showWallpaperPattern = v;
+                    await _saveUserPreferences();
+                    setState(() {});
+                    setSheetState(() {});
+                  },
+                ),
+                if (_isAdmin) ...[
+                  const Divider(color: Colors.white12, height: 20),
+                  const Text(
+                    'صلاحيات المستخدمين (مدير النظام):',
+                    style: TextStyle(fontSize: 12, color: C.amber, fontWeight: FontWeight.bold),
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    value: _allowDeleteForEveryone,
+                    activeThumbColor: C.amber,
+                    title: const Text('السماح بالحذف لدى الطرفين', style: TextStyle(fontSize: 12)),
+                    onChanged: (v) async {
+                      _allowDeleteForEveryone = v;
+                      await _saveUserPreferences();
+                      setSheetState(() {});
+                    },
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    value: _allowCustomAvatar,
+                    activeThumbColor: C.amber,
+                    title: const Text('السماح بتغيير صورة الأيقونة', style: TextStyle(fontSize: 12)),
+                    onChanged: (v) async {
+                      _allowCustomAvatar = v;
+                      await _saveUserPreferences();
+                      setSheetState(() {});
+                    },
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    value: _allowCustomTheme,
+                    activeThumbColor: C.amber,
+                    title: const Text('السماح بتخصيص ألوان المحادثة', style: TextStyle(fontSize: 12)),
+                    onChanged: (v) async {
+                      _allowCustomTheme = v;
+                      await _saveUserPreferences();
+                      setSheetState(() {});
+                    },
+                  ),
+                ],
                 ListTile(
+                  dense: true,
                   leading: const Icon(Icons.delete_sweep_rounded, color: C.red),
-                  title: const Text('مسح رسائل هذه المحادثة', style: TextStyle(fontSize: 12.5, color: C.red)),
+                  title: const Text(
+                    'مسح رسائل هذه المحادثة من جهازي',
+                    style: TextStyle(fontSize: 12, color: C.red),
+                  ),
                   onTap: () async {
                     Navigator.pop(ctx);
                     if (_activeContact == null) return;
                     final k = _contactKey(_activeContact!);
-                    await Db.instance.db.delete('local_chat_messages', where: 'peer_key = ?', whereArgs: [k]);
+                    await Db.instance.db.update(
+                      'local_chat_messages',
+                      {'deleted_for_me': 1},
+                      where: 'peer_key = ?',
+                      whereArgs: [k],
+                    );
                     await _loadMessagesFor(_activeContact!, scrollBottom: false);
                   },
                 ),
@@ -749,41 +1111,15 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  void _toggleRecording() {
-    if (_activeContact == null) return;
-    if (_isRecording) {
-      _recordTimer?.cancel();
-      final dur = _recordSeconds;
-      setState(() {
-        _isRecording = false;
-        _recordSeconds = 0;
-      });
-      if (dur < 1) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('يرجى التحدث لثانية على الأقل ثم إيقاف التسجيل.')),
-        );
-        return;
-      }
-      final mm = (dur ~/ 60).toString().padLeft(2, '0');
-      final ss = (dur % 60).toString().padLeft(2, '0');
-      _sendMessage(overrideText: 'رسالة صوتية ($mm:$ss)', type: 'audio');
-    } else {
-      setState(() {
-        _isRecording = true;
-        _recordSeconds = 0;
-        _showEmojiPanel = false;
-      });
-      _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        setState(() => _recordSeconds++);
-      });
-    }
-  }
-
   void _showMessageActions(RowMap msg) {
-    final msgId = (msg['id'] as num?)?.toInt() ?? 0;
+    final msgId = _toInt(msg['id']);
+    final srvMsgId = _toInt(msg['server_msg_id']);
     final msgType = (msg['message_type'] ?? 'text').toString();
     final text = (msg['message'] ?? '').toString();
+    final isMe = _toInt(msg['sender_is_me'], fallback: 1) == 1;
+
+    // المرسل العادي يُمنع من حذف رسالته لدى المستلم؛ مدير النظام أو المصرّح لهم يمكنهم الحذف لدى الطرفين
+    final canDeleteForEveryone = _isAdmin || (!isMe && _allowDeleteForEveryone);
 
     showModalBottomSheet<void>(
       context: context,
@@ -797,8 +1133,10 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('خيارات الرسالة',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: C.cyan)),
+              const Text(
+                'خيارات الرسالة',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: C.cyan),
+              ),
               const Divider(color: Colors.white12),
               if (msgType != 'audio')
                 ListTile(
@@ -826,74 +1164,53 @@ class _ChatScreenState extends State<ChatScreen> {
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.forward_rounded, color: C.green),
-                title: const Text('إعادة توجيه', style: TextStyle(fontSize: 13)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _openForwardDialog(msg);
-                },
-              ),
-              ListTile(
                 leading: const Icon(Icons.delete_outline_rounded, color: C.red),
-                title: const Text('حذف الرسالة', style: TextStyle(fontSize: 13, color: C.red)),
+                title: const Text('حذف لدي فقط', style: TextStyle(fontSize: 13, color: C.red)),
                 onTap: () async {
                   Navigator.pop(ctx);
-                  await Db.instance.db.delete('local_chat_messages', where: 'id = ?', whereArgs: [msgId]);
+                  await Db.instance.db.update(
+                    'local_chat_messages',
+                    {'deleted_for_me': 1},
+                    where: 'id = ?',
+                    whereArgs: [msgId],
+                  );
                   if (_activeContact != null) {
                     await _loadMessagesFor(_activeContact!, scrollBottom: false);
                   }
                 },
               ),
+              if (canDeleteForEveryone)
+                ListTile(
+                  leading: const Icon(Icons.delete_forever_rounded, color: C.red),
+                  title: const Text(
+                    'حذف لدى الطرفين',
+                    style: TextStyle(fontSize: 13, color: C.red, fontWeight: FontWeight.bold),
+                  ),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final peerKey = _activeContact != null ? _contactKey(_activeContact!) : '';
+                    await Db.instance.db.update(
+                      'local_chat_messages',
+                      {
+                        'deleted_for_everyone': 1,
+                        'message': '🚫 تم حذف هذه الرسالة',
+                        'file_path': '',
+                      },
+                      where: 'id = ?',
+                      whereArgs: [msgId],
+                    );
+                    unawaited(_postToBackend('/api/chat/delete', {
+                      'message_id': srvMsgId > 0 ? srvMsgId : msgId,
+                      'server_msg_id': srvMsgId,
+                      'peer_key': peerKey,
+                      'deleted_for_everyone': 1,
+                    }));
+                    if (_activeContact != null) {
+                      await _loadMessagesFor(_activeContact!, scrollBottom: false);
+                    }
+                  },
+                ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _openForwardDialog(RowMap msg) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: C.card,
-        title: const Text('إعادة توجيه إلى:', style: TextStyle(fontSize: 14, color: C.amber)),
-        content: SizedBox(
-          width: double.maxFinite,
-          height: 260,
-          child: ListView.builder(
-            itemCount: _contacts.length,
-            itemBuilder: (_, i) {
-              final target = _contacts[i];
-              return ListTile(
-                dense: true,
-                title: Text((target['name'] ?? '').toString(), style: const TextStyle(fontSize: 12.5)),
-                subtitle: Text((target['subtitle'] ?? '').toString(), style: const TextStyle(fontSize: 10)),
-                trailing: const Icon(Icons.send_rounded, size: 16, color: C.cyan),
-                onTap: () async {
-                  Navigator.pop(ctx);
-                  final key = _contactKey(target);
-                  await Db.instance.db.insert('local_chat_messages', {
-                    'peer_key': key,
-                    'sender_is_me': 1,
-                    'message_type': (msg['message_type'] ?? 'text').toString(),
-                    'message': (msg['message'] ?? '').toString(),
-                    'file_path': (msg['file_path'] ?? '').toString(),
-                    'is_read': 0,
-                    'created_at': DateTime.now().toIso8601String(),
-                  });
-                  unawaited(_postToBackend({
-                    'receiver_key': key,
-                    'message_type': (msg['message_type'] ?? 'text').toString(),
-                    'file_path': (msg['file_path'] ?? '').toString(),
-                    'message': (msg['message'] ?? '').toString(),
-                  }));
-                  if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('تم إعادة التوجيه إلى ${target['name']}')),
-                  );
-                },
-              );
-            },
           ),
         ),
       ),
@@ -921,13 +1238,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final contact = _activeContact;
     if (contact == null) return;
     _callTimer?.cancel();
+    if (_notifyCalls && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('بدء مكالمة صوتية مع ${contact['name']}')),
+      );
+    }
     setState(() {
       _inCall = true;
       _isMuted = false;
       _isSpeakerOn = true;
       _callSeconds = 0;
       _callStatus = _serverUrl.isNotEmpty
-          ? 'متصل صوتياً عبر خادم الشبكة...'
+          ? 'جاري إرسال إشارة الاتصال الصوتي عبر السيرفر...'
           : 'جاري الاتصال الصوتي المباشر...';
     });
 
@@ -962,26 +1284,28 @@ class _ChatScreenState extends State<ChatScreen> {
     final letter = name.isNotEmpty ? name.substring(0, 1) : '؟';
 
     if (avatarPath.isNotEmpty && File(avatarPath).existsSync()) {
-      return CircleAvatar(
-        radius: radius,
-        backgroundImage: FileImage(File(avatarPath)),
-      );
+      return CircleAvatar(radius: radius, backgroundImage: FileImage(File(avatarPath)));
     }
     return CircleAvatar(
       radius: radius,
       backgroundColor: _chatTheme.primary.withValues(alpha: 0.28),
       child: Text(
         letter,
-        style: TextStyle(fontSize: radius * 0.72, fontWeight: FontWeight.bold, color: _chatTheme.accent),
+        style: TextStyle(
+          fontSize: radius * 0.72,
+          fontWeight: FontWeight.bold,
+          color: _chatTheme.accent,
+        ),
       ),
     );
   }
 
-  Widget _buildReceiptIcon({required bool peerOnline, required bool isRead}) {
-    if (!peerOnline && !isRead) {
+  Widget _buildReceiptIcon({required bool isDelivered, required bool isRead}) {
+    if (!_showReadReceipts) return const SizedBox.shrink();
+    if (!isDelivered && !isRead) {
       return const Text(
         '✓',
-        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white60),
+        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white54),
       );
     }
     if (isRead) {
@@ -992,7 +1316,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     return const Text(
       '✓✓',
-      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white70),
+      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white75),
     );
   }
 
@@ -1134,8 +1458,10 @@ class _ChatScreenState extends State<ChatScreen> {
                       child: _buildAvatar(_activeContact!, radius: 44),
                     ),
                     const SizedBox(height: 16),
-                    Text(peerName,
-                        style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: _chatTheme.accent)),
+                    Text(
+                      peerName,
+                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: _chatTheme.accent),
+                    ),
                     const SizedBox(height: 10),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
@@ -1162,9 +1488,14 @@ class _ChatScreenState extends State<ChatScreen> {
                       children: [
                         ElevatedButton.icon(
                           onPressed: () => setState(() => _isSpeakerOn = !_isSpeakerOn),
-                          icon: Icon(_isSpeakerOn ? Icons.volume_up_rounded : Icons.hearing_rounded, size: 18),
-                          label: Text(_isSpeakerOn ? 'مكبر الصوت مفعل' : 'السماعة العادية',
-                              style: const TextStyle(fontSize: 12)),
+                          icon: Icon(
+                            _isSpeakerOn ? Icons.volume_up_rounded : Icons.hearing_rounded,
+                            size: 18,
+                          ),
+                          label: Text(
+                            _isSpeakerOn ? 'مكبر الصوت مفعل' : 'السماعة العادية',
+                            style: const TextStyle(fontSize: 12),
+                          ),
                           style: ElevatedButton.styleFrom(
                             backgroundColor: _isSpeakerOn ? _chatTheme.accent : const Color(0xFF334155),
                             foregroundColor: Colors.black,
@@ -1173,8 +1504,10 @@ class _ChatScreenState extends State<ChatScreen> {
                         ElevatedButton.icon(
                           onPressed: () => setState(() => _isMuted = !_isMuted),
                           icon: Icon(_isMuted ? Icons.mic_off_rounded : Icons.mic_rounded, size: 18),
-                          label: Text(_isMuted ? 'الميكروفون مكتوم' : 'الميكروفون مفعل',
-                              style: const TextStyle(fontSize: 12)),
+                          label: Text(
+                            _isMuted ? 'الميكروفون مكتوم' : 'الميكروفون مفعل',
+                            style: const TextStyle(fontSize: 12),
+                          ),
                           style: ElevatedButton.styleFrom(
                             backgroundColor: _isMuted ? C.amber : const Color(0xFF334155),
                             foregroundColor: _isMuted ? Colors.black : Colors.white,
@@ -1218,6 +1551,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final phone = (contact['phone'] ?? '').toString();
       final key = _contactKey(contact);
       final online = _onlineMap[key] ?? false;
+      final lastSeen = _lastSeenMap[key] ?? 'منذ قليل';
 
       return Scaffold(
         backgroundColor: _chatTheme.bgDark,
@@ -1241,7 +1575,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   children: [
                     Text(name, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
                     Text(
-                      _peerTyping ? 'يكتب الآن...' : (online ? 'متصل الآن' : 'غير متصل'),
+                      _peerTyping
+                          ? 'يكتب الآن...'
+                          : (online
+                              ? 'متصل الآن'
+                              : (_showLastSeen ? 'آخر ظهور: $lastSeen' : 'غير متصل')),
                       style: TextStyle(fontSize: 10.5, color: online ? C.green : Colors.white70),
                     ),
                   ],
@@ -1263,7 +1601,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             IconButton(
               icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
-              tooltip: 'إعدادات وألوان المحادثة',
+              tooltip: 'إعدادات المحادثة',
               onPressed: _openChatSettingsSheet,
             ),
           ],
@@ -1283,8 +1621,10 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: _messages.isEmpty
                     ? const Center(
-                        child: Text('لا توجد رسائل. ابدأ المحادثة الآن!',
-                            style: TextStyle(color: Colors.white54, fontSize: 12.5)),
+                        child: Text(
+                          'لا توجد رسائل. ابدأ المحادثة الآن!',
+                          style: TextStyle(color: Colors.white54, fontSize: 12.5),
+                        ),
                       )
                     : ListView.builder(
                         controller: _msgScroll,
@@ -1292,18 +1632,20 @@ class _ChatScreenState extends State<ChatScreen> {
                         itemCount: _messages.length,
                         itemBuilder: (_, i) {
                           final m = _messages[i];
-                          final isMe = ((m['sender_is_me'] as num?)?.toInt() ?? 1) == 1;
+                          final isMe = _toInt(m['sender_is_me'], fallback: 1) == 1;
                           final mType = (m['message_type'] ?? 'text').toString();
                           final isAudio = mType == 'audio';
                           final isSticker = mType == 'sticker';
-                          final isRead = ((m['is_read'] as num?)?.toInt() ?? 0) == 1;
+                          final isDeletedEveryone = _toInt(m['deleted_for_everyone']) == 1;
+                          final isDelivered = _toInt(m['is_delivered']) == 1;
+                          final isRead = _toInt(m['is_read']) == 1;
                           final created = (m['created_at'] ?? '').toString();
                           final hhmm = created.length >= 16 ? created.substring(11, 16) : '';
 
                           return Align(
                             alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
                             child: GestureDetector(
-                              onLongPress: () => _showMessageActions(m),
+                              onLongPress: isDeletedEveryone ? null : () => _showMessageActions(m),
                               child: Container(
                                 margin: const EdgeInsets.only(bottom: 8),
                                 padding: EdgeInsets.symmetric(
@@ -1312,12 +1654,12 @@ class _ChatScreenState extends State<ChatScreen> {
                                 ),
                                 constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
                                 decoration: BoxDecoration(
-                                  gradient: isMe
-                                      ? LinearGradient(
-                                          colors: [_chatTheme.myBubbleStart, _chatTheme.myBubbleEnd],
-                                        )
+                                  gradient: isMe && !isDeletedEveryone
+                                      ? LinearGradient(colors: [_chatTheme.myBubbleStart, _chatTheme.myBubbleEnd])
                                       : null,
-                                  color: isMe ? null : _chatTheme.peerBubble,
+                                  color: isDeletedEveryone
+                                      ? Colors.white10
+                                      : (isMe ? null : _chatTheme.peerBubble),
                                   borderRadius: BorderRadius.only(
                                     topLeft: const Radius.circular(16),
                                     topRight: const Radius.circular(16),
@@ -1332,7 +1674,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                       mainAxisSize: MainAxisSize.min,
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
-                                        if (isAudio) ...[
+                                        if (isAudio && !isDeletedEveryone) ...[
                                           Icon(Icons.graphic_eq_rounded, size: 18, color: _chatTheme.accent),
                                           const SizedBox(width: 6),
                                         ],
@@ -1340,17 +1682,20 @@ class _ChatScreenState extends State<ChatScreen> {
                                           child: Text(
                                             (m['message'] ?? '').toString(),
                                             style: TextStyle(
+                                              fontStyle: isDeletedEveryone ? FontStyle.italic : FontStyle.normal,
                                               fontSize: isSticker ? 18 : 13,
                                               fontWeight: isSticker ? FontWeight.bold : FontWeight.normal,
-                                              color: Colors.white,
+                                              color: isDeletedEveryone ? Colors.white60 : Colors.white,
                                             ),
                                           ),
                                         ),
-                                        const SizedBox(width: 4),
-                                        InkWell(
-                                          onTap: () => _showMessageActions(m),
-                                          child: const Icon(Icons.more_vert_rounded, size: 16, color: Colors.white70),
-                                        ),
+                                        if (!isDeletedEveryone) ...[
+                                          const SizedBox(width: 4),
+                                          InkWell(
+                                            onTap: () => _showMessageActions(m),
+                                            child: const Icon(Icons.more_vert_rounded, size: 16, color: Colors.white70),
+                                          ),
+                                        ],
                                       ],
                                     ),
                                     const SizedBox(height: 4),
@@ -1358,9 +1703,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(hhmm, style: const TextStyle(fontSize: 9.5, color: Colors.white70)),
-                                        if (isMe) ...[
+                                        if (isMe && !isDeletedEveryone) ...[
                                           const SizedBox(width: 4),
-                                          _buildReceiptIcon(peerOnline: online, isRead: isRead),
+                                          _buildReceiptIcon(isDelivered: isDelivered, isRead: isRead),
                                         ],
                                       ],
                                     ),
@@ -1372,6 +1717,43 @@ class _ChatScreenState extends State<ChatScreen> {
                         },
                       ),
               ),
+              if (_isRecording)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  color: const Color(0xFF1E1B24),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _isPaused ? Icons.pause_circle_filled_rounded : Icons.fiber_manual_record_rounded,
+                        color: _isPaused ? C.amber : C.red,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _isPaused
+                              ? 'متوقف مؤقتاً (${_formatDuration(_recordSeconds)}) — اضغط الميك للاستئناف'
+                              : 'جاري التسجيل (${_formatDuration(_recordSeconds)})...',
+                          style: const TextStyle(fontSize: 12, color: Colors.white),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _cancelVoiceRecording,
+                        icon: const Icon(Icons.close_rounded, color: Colors.white70),
+                        tooltip: 'إلغاء التسجيل',
+                      ),
+                      CircleAvatar(
+                        radius: 18,
+                        backgroundColor: _chatTheme.accent,
+                        child: IconButton(
+                          icon: const Icon(Icons.send_rounded, color: Colors.black, size: 16),
+                          onPressed: _sendRecordedAudio,
+                          tooltip: 'إرسال التسجيل الصوتي',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Container(
                 padding: const EdgeInsets.fromLTRB(6, 8, 8, 10),
                 decoration: const BoxDecoration(
@@ -1394,7 +1776,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     IconButton(
                       onPressed: _openAttachmentsSheet,
                       icon: const Icon(Icons.attach_file_rounded, color: Colors.white70),
-                      tooltip: 'مرفقات',
+                      tooltip: 'إرفاق صور ومستندات',
                     ),
                     Expanded(
                       child: TextField(
@@ -1404,29 +1786,32 @@ class _ChatScreenState extends State<ChatScreen> {
                         onTap: () {
                           if (_showEmojiPanel) setState(() => _showEmojiPanel = false);
                         },
-                        decoration: InputDecoration(
-                          hintText: _isRecording
-                              ? 'جاري التسجيل الصوتي (${_formatDuration(_recordSeconds)})...'
-                              : 'اكتب رسالة...',
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: const InputDecoration(
+                          hintText: 'اكتب رسالة...',
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         ),
                         onSubmitted: (_) => _sendMessage(),
                       ),
                     ),
                     const SizedBox(width: 4),
                     IconButton(
-                      onPressed: _toggleRecording,
+                      onPressed: _toggleVoiceRecording,
                       icon: Icon(
-                        _isRecording ? Icons.stop_circle_rounded : Icons.mic_rounded,
-                        color: _isRecording ? C.red : C.amber,
+                        _isRecording
+                            ? (_isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded)
+                            : Icons.mic_rounded,
+                        color: _isRecording ? C.amber : C.green,
                       ),
-                      tooltip: _isRecording ? 'إيقاف وإرسال التسجيل' : 'تسجيل صوتي',
+                      tooltip: _isRecording
+                          ? (_isPaused ? 'استئناف التسجيل' : 'إيقاف مؤقت')
+                          : 'بدء التسجيل الصوتي',
                     ),
                     CircleAvatar(
                       backgroundColor: _chatTheme.accent,
                       child: IconButton(
                         icon: const Icon(Icons.send_rounded, color: Colors.black, size: 19),
-                        onPressed: () => _sendMessage(),
+                        onPressed: () => _isRecording ? _sendRecordedAudio() : _sendMessage(),
+                        tooltip: 'إرسال',
                       ),
                     ),
                   ],
@@ -1455,8 +1840,8 @@ class _ChatScreenState extends State<ChatScreen> {
         title: const Text('المحادثات والاتصال'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.palette_rounded),
-            tooltip: 'ألوان وخصائص المحادثة',
+            icon: const Icon(Icons.more_vert_rounded),
+            tooltip: 'إعدادات المحادثة والصلاحيات',
             onPressed: _openChatSettingsSheet,
           ),
           IconButton(
@@ -1509,7 +1894,8 @@ class _ChatScreenState extends State<ChatScreen> {
           Expanded(
             child: filtered.isEmpty
                 ? const Center(
-                    child: Text('لا توجد محادثات', style: TextStyle(color: Colors.white54, fontSize: 13)))
+                    child: Text('لا توجد محادثات', style: TextStyle(color: Colors.white54, fontSize: 13)),
+                  )
                 : ListView.builder(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     itemCount: filtered.length,
@@ -1517,6 +1903,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       final c = filtered[i];
                       final key = _contactKey(c);
                       final online = _onlineMap[key] ?? false;
+                      final lastSeen = _lastSeenMap[key] ?? 'منذ قليل';
                       final unread = _unreadMap[key] ?? 0;
                       final phone = (c['phone'] ?? '').toString();
                       final isStaff = (c['kind'] ?? 'sub').toString() == 'staff';
@@ -1582,11 +1969,12 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        online ? 'متصل الآن • ${c['subtitle']}' : (c['subtitle'] ?? '').toString(),
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          color: online ? C.green : Colors.white54,
-                                        ),
+                                        online
+                                            ? 'متصل الآن • ${c['subtitle']}'
+                                            : (_showLastSeen
+                                                ? 'آخر ظهور: $lastSeen'
+                                                : (c['subtitle'] ?? '').toString()),
+                                        style: TextStyle(fontSize: 10.5, color: online ? C.green : Colors.white54),
                                       ),
                                     ],
                                   ),
@@ -1595,14 +1983,14 @@ class _ChatScreenState extends State<ChatScreen> {
                                   Container(
                                     margin: const EdgeInsets.only(left: 6),
                                     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: C.red,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
+                                    decoration: BoxDecoration(color: C.red, borderRadius: BorderRadius.circular(12)),
                                     child: Text(
                                       unread > 99 ? '99+' : '$unread',
                                       style: const TextStyle(
-                                          fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white),
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white,
+                                      ),
                                     ),
                                   ),
                                 IconButton(
