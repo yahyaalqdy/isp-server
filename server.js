@@ -1,4 +1,4 @@
-// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية مع المحادثات)
+// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية مع المحادثات والسينما وحرب الأبراج)
 // التشغيل: npm install ثم npm start
 // يتطلب Node.js الإصدار 22.5.0 أو أحدث (لدعم node:sqlite)
 
@@ -65,6 +65,37 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_chat_pair ON chat_messages(sender_key, receiver_key, id);
+
+-- ===== السينما المجانية وحرب الأبراج الحية =====
+CREATE TABLE IF NOT EXISTS media_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'movies',
+  quality TEXT NOT NULL DEFAULT 'HD',
+  duration TEXT DEFAULT '',
+  description TEXT DEFAULT '',
+  stream_url TEXT NOT NULL,
+  is_free INTEGER NOT NULL DEFAULT 1,
+  views INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS game_rooms (
+  room_code TEXT PRIMARY KEY,
+  host_name TEXT NOT NULL,
+  guest_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'waiting',
+  winner_name TEXT NOT NULL DEFAULT '',
+  state_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS game_scores (
+  player_name TEXT PRIMARY KEY,
+  wins INTEGER NOT NULL DEFAULT 0,
+  points INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `);
 
 const SYNC_TABLES = ['users','packages','networks','main_devices','antennas','modems','subscribers','vouchers','wallets','sales','tickets','deposits'];
@@ -115,6 +146,19 @@ if (userCount === 0) {
   prep('INSERT INTO users (username, password_hash, full_name, role, is_active) VALUES (?,?,?,?,1)').run('admin', hashPassword('admin'), 'مدير النظام', 'admin');
   prep("INSERT INTO packages (name, price, upload_limit, download_limit, validity_days) VALUES ('باقة 1 ميجا — شهري', 3000, '512 Kbps', '1 Mbps', 30)").run();
   prep("INSERT INTO wallets (wallet_name, wallet_code, opening_balance, balance) VALUES ('المحفظة الرئيسية','MAIN',0,0)").run();
+}
+
+const mediaCount = prep('SELECT COUNT(*) AS c FROM media_items').get().c;
+if (mediaCount === 0) {
+  const seedMedia = [
+    ['رحلة الفضاء والنجوم (وثائقي مجاني)', 'docs', 'FHD 1080p', '48 د', 'فيلم وثائقي مجاني لمشتركي الشبكة حول استكشاف الفضاء.', 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4'],
+    ['مغامرات الغابة الرقمية (أفلام)', 'movies', 'HD 720p', '1س 25د', 'فيلم مغامرات وتشويق متاح مجاناً عبر استراحة الشبكة.', 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4'],
+    ['حكايات الأبطال الصغار (مسلسلات وأطفال)', 'kids', 'HD 720p', '24 د', 'حلقة عائلية ممتعة للأطفال بدون إعلانات مزعجة.', 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4'],
+    ['أسرار المحيطات العميقة (مسلسلات)', 'series', 'FHD 1080p', '42 د', 'سلسلة وثائقية درامية عن الكائنات البحرية.', 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerJoy.mp4'],
+  ];
+  for (const item of seedMedia) {
+    prep('INSERT INTO media_items (title, category, quality, duration, description, stream_url, is_free) VALUES (?,?,?,?,?,?,1)').run(...item);
+  }
 }
 
 const app = express();
@@ -170,7 +214,17 @@ function registerFailure(ip, pathName, reason) {
 }
 
 app.use('/api', (req, res, next) => {
-  if (req.path === '/login' || req.path === '/security/whoami' || req.path.startsWith('/sync/') || req.path.startsWith('/chat/')) return next();
+  if (
+    req.path === '/login' ||
+    req.path === '/security/whoami' ||
+    req.path.startsWith('/sync/') ||
+    req.path.startsWith('/chat/') ||
+    req.path === '/media' ||
+    req.path.startsWith('/media/') ||
+    req.path.startsWith('/game/')
+  ) {
+    return next();
+  }
   const providedKey = req.headers['x-api-key'];
   if (providedKey && providedKey !== API_SECRET_KEY) {
     return res.status(401).json({ ok: false, error: 'غير مصرح لك بالوصول (API Key غير صحيح)' });
@@ -179,7 +233,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/', (req, res) => {
-  res.json({ ok: true, name: 'ISP Billing Server', version: '1.0.0', tables: TABLES, now: new Date().toISOString() });
+  res.json({ ok: true, name: 'ISP Billing Server', version: '1.1.0', tables: TABLES, now: new Date().toISOString() });
 });
 
 app.post('/api/login', (req, res) => {
@@ -386,6 +440,254 @@ app.post('/api/chat/delete', (req, res) => {
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
+});
+
+// ===================== منصة السينما والمشاهدة المجانية =====================
+app.get('/api/media', (req, res) => {
+  const cat = String(req.query.category || 'all').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  let items = cat && cat !== 'all'
+    ? prep('SELECT * FROM media_items WHERE category = ? ORDER BY id DESC').all(cat)
+    : prep('SELECT * FROM media_items ORDER BY id DESC').all();
+
+  if (q) {
+    items = items.filter(
+      (m) =>
+        String(m.title || '').toLowerCase().includes(q) ||
+        String(m.description || '').toLowerCase().includes(q)
+    );
+  }
+  res.json({ ok: true, items });
+});
+
+app.post('/api/media', (req, res) => {
+  const { title, category, quality, duration, description, stream_url } = req.body || {};
+  if (!title || !stream_url) {
+    return res.status(400).json({ ok: false, error: 'عنوان العمل ورابط المشاهدة مطلوبان' });
+  }
+  const info = prep(
+    'INSERT INTO media_items (title, category, quality, duration, description, stream_url, is_free) VALUES (?,?,?,?,?,?,1)'
+  ).run(
+    String(title).trim(),
+    String(category || 'movies').trim(),
+    String(quality || 'HD').trim(),
+    String(duration || '').trim(),
+    String(description || '').trim(),
+    String(stream_url).trim()
+  );
+  const row = prep('SELECT * FROM media_items WHERE id = ?').get(info.lastInsertRowid);
+  res.json({ ok: true, item: row });
+});
+
+app.post('/api/media/:id/view', (req, res) => {
+  const id = Number(req.params.id || 0);
+  if (!id) return res.status(400).json({ ok: false });
+  prep('UPDATE media_items SET views = views + 1 WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+// ===================== لعبة حرب الأبراج الحية (NetClash Arena) =====================
+function createInitialTowers() {
+  return [
+    { id: 1, name: 'برج النواة الرئيسي', owner: 'neutral', signal: 50, level: 1, shield: false },
+    { id: 2, name: 'مقوي الشمال 5G', owner: 'p1', signal: 75, level: 1, shield: false },
+    { id: 3, name: 'برج الألياف الأوسط', owner: 'neutral', signal: 60, level: 1, shield: false },
+    { id: 4, name: 'مقوي الجنوب السريع', owner: 'p2', signal: 75, level: 1, shield: false },
+    { id: 5, name: 'محطة البث الحية', owner: 'neutral', signal: 50, level: 1, shield: false },
+  ];
+}
+
+function recordWin(winnerName) {
+  if (!winnerName) return;
+  prep(`
+    INSERT INTO game_scores (player_name, wins, points, updated_at)
+    VALUES (?, 1, 100, datetime('now'))
+    ON CONFLICT(player_name) DO UPDATE SET
+      wins = wins + 1,
+      points = points + 100,
+      updated_at = datetime('now')
+  `).run(winnerName);
+}
+
+app.get('/api/game/rooms', (req, res) => {
+  const rooms = prep("SELECT * FROM game_rooms WHERE status != 'finished' ORDER BY updated_at DESC LIMIT 20").all();
+  res.json({
+    ok: true,
+    rooms: rooms.map((r) => ({
+      room_code: r.room_code,
+      host_name: r.host_name,
+      guest_name: r.guest_name,
+      status: r.status,
+      winner_name: r.winner_name,
+      state: JSON.parse(r.state_json || '{}'),
+      updated_at: r.updated_at,
+    })),
+  });
+});
+
+app.post('/api/game/rooms', (req, res) => {
+  const playerName = String((req.body || {}).player_name || 'مشترك').trim() || 'مشترك';
+  const requestedCode = String((req.body || {}).room_code || '').trim().toUpperCase();
+  const roomCode = requestedCode || `CLASH-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const existing = prep('SELECT * FROM game_rooms WHERE room_code = ?').get(roomCode);
+  if (existing) {
+    let guest = existing.guest_name;
+    let status = existing.status;
+    if (!guest && existing.host_name !== playerName) {
+      guest = playerName;
+      status = 'active';
+      prep("UPDATE game_rooms SET guest_name = ?, status = 'active', updated_at = datetime('now') WHERE room_code = ?")
+        .run(guest, roomCode);
+    }
+    const updated = prep('SELECT * FROM game_rooms WHERE room_code = ?').get(roomCode);
+    return res.json({
+      ok: true,
+      room: {
+        room_code: updated.room_code,
+        host_name: updated.host_name,
+        guest_name: updated.guest_name,
+        status: updated.status,
+        winner_name: updated.winner_name,
+        state: JSON.parse(updated.state_json || '{}'),
+      },
+    });
+  }
+
+  const initialState = {
+    towers: createInitialTowers(),
+    p1Energy: 100,
+    p2Energy: 100,
+    turn: 'p1',
+    round: 1,
+    log: [`أنشأ ${playerName} غرفة حرب الأبراج (${roomCode}) — بانتظار انضمام منافس أو بدء اللعب.`],
+  };
+
+  prep('INSERT INTO game_rooms (room_code, host_name, status, state_json) VALUES (?,?,?,?)')
+    .run(roomCode, playerName, 'waiting', JSON.stringify(initialState));
+
+  res.json({
+    ok: true,
+    room: {
+      room_code: roomCode,
+      host_name: playerName,
+      guest_name: '',
+      status: 'waiting',
+      winner_name: '',
+      state: initialState,
+    },
+  });
+});
+
+app.post('/api/game/move', (req, res) => {
+  const { room_code, player_name, tower_id, action_type } = req.body || {};
+  const code = String(room_code || '').trim().toUpperCase();
+  const pName = String(player_name || 'مشترك').trim();
+  const tId = Number(tower_id || 1);
+  const act = String(action_type || 'boost').trim();
+
+  const room = prep('SELECT * FROM game_rooms WHERE room_code = ?').get(code);
+  if (!room) return res.status(404).json({ ok: false, error: 'الغرفة غير موجودة' });
+
+  const state = JSON.parse(room.state_json || '{}');
+  const towers = Array.isArray(state.towers) ? state.towers : createInitialTowers();
+  const isHost = room.host_name === pName;
+  const side = isHost ? 'p1' : 'p2';
+  const enemySide = side === 'p1' ? 'p2' : 'p1';
+
+  const target = towers.find((t) => Number(t.id) === tId) || towers[0];
+  let note = '';
+
+  if (act === 'boost') {
+    if (target.owner === side) {
+      target.signal = Math.min(100, Number(target.signal || 50) + 25);
+      note = `${pName} عزّز إشارة «${target.name}» إلى ${target.signal}%`;
+    } else if (target.shield) {
+      target.shield = false;
+      note = `${pName} كسر جدار الحماية عن «${target.name}»`;
+    } else {
+      const dmg = 28 * Number(target.level || 1);
+      target.signal = Number(target.signal || 50) - dmg;
+      if (target.signal <= 0) {
+        target.owner = side;
+        target.signal = 50;
+        target.level = 1;
+        note = `🔥 سيطر ${pName} على «${target.name}»!`;
+      } else {
+        note = `⚡ وجّه ${pName} نبضة بيانات ضد «${target.name}» (الإشارة: ${target.signal}%)`;
+      }
+    }
+  } else if (act === 'upgrade') {
+    if (target.owner === side && Number(target.level || 1) < 5) {
+      target.level = Number(target.level || 1) + 1;
+      target.signal = Math.min(100, Number(target.signal || 50) + 20);
+      note = `🚀 رقّى ${pName} برج «${target.name}» إلى المستوى Lv.${target.level}`;
+    } else {
+      note = `${pName} حاول ترقية برج غير مملوك له.`;
+    }
+  } else if (act === 'shield') {
+    if (target.owner === side) {
+      target.shield = true;
+      note = `🛡️ فعّل ${pName} جدار الحماية على «${target.name}»`;
+    }
+  } else if (act === 'jam') {
+    const enemyTower = towers.find((t) => t.owner === enemySide);
+    if (enemyTower) {
+      enemyTower.signal = Math.max(10, Number(enemyTower.signal || 50) - 25);
+      note = `📡 شوّش ${pName} على برج الخصم «${enemyTower.name}»`;
+    }
+  }
+
+  state.towers = towers;
+  state.round = Number(state.round || 1) + 1;
+  state.log = [note, ...(Array.isArray(state.log) ? state.log : [])].slice(0, 12);
+
+  const p1Count = towers.filter((t) => t.owner === 'p1').length;
+  const p2Count = towers.filter((t) => t.owner === 'p2').length;
+
+  let status = room.status === 'waiting' && !isHost ? 'active' : room.status;
+  let winnerName = room.winner_name || '';
+
+  if (p1Count >= 4) {
+    status = 'finished';
+    winnerName = room.host_name;
+    recordWin(winnerName);
+    state.log = [`🏆 حسم ${winnerName} المعركة بالسيطرة على ${p1Count} أبراج!`, ...state.log].slice(0, 12);
+  } else if (p2Count >= 4 && room.guest_name) {
+    status = 'finished';
+    winnerName = room.guest_name;
+    recordWin(winnerName);
+    state.log = [`🏆 حسم ${winnerName} المعركة بالسيطرة على ${p2Count} أبراج!`, ...state.log].slice(0, 12);
+  }
+
+  prep(`
+    UPDATE game_rooms
+    SET guest_name = CASE WHEN guest_name = '' AND host_name != ? THEN ? ELSE guest_name END,
+        status = ?,
+        winner_name = ?,
+        state_json = ?,
+        updated_at = datetime('now')
+    WHERE room_code = ?
+  `).run(pName, pName, status, winnerName, JSON.stringify(state), code);
+
+  const updated = prep('SELECT * FROM game_rooms WHERE room_code = ?').get(code);
+  res.json({
+    ok: true,
+    room: {
+      room_code: updated.room_code,
+      host_name: updated.host_name,
+      guest_name: updated.guest_name,
+      status: updated.status,
+      winner_name: updated.winner_name,
+      state,
+    },
+  });
+});
+
+app.get('/api/game/leaderboard', (req, res) => {
+  const rows = prep('SELECT * FROM game_scores ORDER BY points DESC, wins DESC LIMIT 15').all();
+  res.json({ ok: true, leaders: rows });
 });
 
 // ---- CRUD عام لكل الجداول ----
