@@ -119,7 +119,7 @@ class _ChatScreenState extends State<ChatScreen> {
     '🤝', '😊', '😜', '🤔', '😅', '🙌', '💯', '🎉', '📞', '🔒',
   ];
 
-  static const List> _stickers = [
+  static const List<Map<String, String>> _stickers = [
     {'emoji': '⚡', 'label': 'نت سريع'},
     {'emoji': '📶', 'label': 'إشارة ممتازة'},
     {'emoji': '💳', 'label': 'تم السداد'},
@@ -144,7 +144,6 @@ class _ChatScreenState extends State<ChatScreen> {
   String _roleFilter = 'all';
   String _serverUrl = '';
 
-  // إعدادات خاصة بكل مستخدم
   String _selectedThemeId = 'omar_emerald';
   bool _showWallpaperPattern = true;
   bool _notifyMessages = true;
@@ -162,7 +161,6 @@ class _ChatScreenState extends State<ChatScreen> {
   RowMap? _activeContact;
   bool _peerTyping = false;
 
-  // حالة التسجيل الصوتي
   bool _isRecording = false;
   bool _isPaused = false;
   int _recordSeconds = 0;
@@ -170,7 +168,6 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _recordTimer;
   Timer? _pollTimer;
 
-  // حالة المكالمة الصوتية
   bool _inCall = false;
   bool _isMuted = false;
   bool _isSpeakerOn = true;
@@ -549,7 +546,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future?> _postToBackend(
+  Future<Map<String, dynamic>?> _postToBackend(
     String path,
     Map<String, dynamic> payload,
   ) async {
@@ -623,7 +620,10 @@ class _ChatScreenState extends State<ChatScreen> {
     });
 
     if (resp != null && resp['ok'] != false) {
-      final srvId = _toInt(resp['id'] ?? resp['message_id']);
+      // ✅ إصلاح: استخراج رقم الرسالة من داخل الكائن message الذي يرجعه السيرفر
+      final msgObj = resp['message'];
+      final srvId = _toInt(msgObj is Map ? msgObj['id'] : (resp['id'] ?? resp['message_id']));
+      
       await Db.instance.db.update(
         'local_chat_messages',
         {
@@ -1118,7 +1118,6 @@ class _ChatScreenState extends State<ChatScreen> {
     final text = (msg['message'] ?? '').toString();
     final isMe = _toInt(msg['sender_is_me'], fallback: 1) == 1;
 
-    // المرسل العادي يُمنع من حذف رسالته لدى المستلم؛ مدير النظام أو المصرّح لهم يمكنهم الحذف لدى الطرفين
     final canDeleteForEveryone = _isAdmin || (!isMe && _allowDeleteForEveryone);
 
     showModalBottomSheet<void>(
