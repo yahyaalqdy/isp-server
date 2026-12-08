@@ -546,7 +546,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future<Map<String, dynamic>?> _postToBackend(
+  Future?> _postToBackend(
     String path,
     Map<String, dynamic> payload,
   ) async {
@@ -620,10 +620,9 @@ class _ChatScreenState extends State<ChatScreen> {
     });
 
     if (resp != null && resp['ok'] != false) {
-      // ✅ إصلاح: استخراج رقم الرسالة من داخل الكائن message الذي يرجعه السيرفر
       final msgObj = resp['message'];
       final srvId = _toInt(msgObj is Map ? msgObj['id'] : (resp['id'] ?? resp['message_id']));
-      
+
       await Db.instance.db.update(
         'local_chat_messages',
         {
@@ -1315,7 +1314,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     return const Text(
       '✓✓',
-      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white75),
+      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.white70),
     );
   }
 
