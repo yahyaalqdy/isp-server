@@ -546,7 +546,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future?> _postToBackend(
+  Future<Map<String, dynamic>?> _postToBackend(
     String path,
     Map<String, dynamic> payload,
   ) async {
