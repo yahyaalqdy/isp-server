@@ -1,4 +1,4 @@
-// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية مع المحادثات والسينما وحرب الأبراج)
+// server.js — سيرفر الكمبيوتر المركزي لنظام شبكات الإنترنت (النسخة النهائية مع المحادثات والسينما وحرب الأبراج والترخيص)
 // التشغيل: npm install ثم npm start
 // يتطلب Node.js الإصدار 22.5.0 أو أحدث (لدعم node:sqlite)
 
@@ -191,6 +191,7 @@ app.use((req, res, next) => {
   const ip = clientIp(req);
   if (ip === '127.0.0.1' || ip === '::1' || ip === 'unknown') return next();
   if (req.path.startsWith('/api/security/')) return next();
+  if (req.path.startsWith('/admin/') || req.path.startsWith('/api/admin/')) return next(); // admin dashboard
   if (req.path === '/' || req.path === '/health') return next();
 
   const rule = activeRule(ip);
@@ -219,6 +220,7 @@ app.use('/api', (req, res, next) => {
     req.path === '/security/whoami' ||
     req.path.startsWith('/sync/') ||
     req.path.startsWith('/chat/') ||
+    req.path.startsWith('/license/') || // ✅ جديد: مسارات الترخيص
     req.path === '/media' ||
     req.path.startsWith('/media/') ||
     req.path.startsWith('/game/')
@@ -689,6 +691,595 @@ app.get('/api/game/leaderboard', (req, res) => {
   const rows = prep('SELECT * FROM game_scores ORDER BY points DESC, wins DESC LIMIT 15').all();
   res.json({ ok: true, leaders: rows });
 });
+
+// ========================================================================
+// ============ قسم الترخيص + لوحة التحكم (أضف قبل CRUD العام) ============
+// ========================================================================
+
+const LICENSE_SECRET =
+  process.env.LICENSE_SECRET || 'CHANGE_THIS_TO_YOUR_PRIVATE_SECRET_KEY_2026';
+const LICENSE_VERSION = 'NETMASTER_V3';
+const ADMIN_KEY = process.env.ADMIN_KEY || 'ChangeMe_AdminKey_2026';
+
+// ---------- 1) جدول التراخيص ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS licenses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_code TEXT UNIQUE,
+  device_fp TEXT,
+  trial_start TEXT NOT NULL,
+  activated INTEGER NOT NULL DEFAULT 0,
+  is_blocked INTEGER NOT NULL DEFAULT 0,
+  activation_code TEXT,
+  last_seen TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_license_fp ON licenses(device_fp);
+`);
+
+// ---------- 2) توليد كود التفعيل (مطابق لـ license.dart) ----------
+function generateLicenseKey(deviceCode) {
+  const clean = String(deviceCode || '').trim().toUpperCase();
+  if (!clean) return '';
+  const hash = (s) => crypto.createHash('sha256').update(s).digest();
+  const l1 = hash(`${clean}|${LICENSE_SECRET}|${LICENSE_VERSION}`);
+  const l2 = hash(`${l1.toString('hex')}|netmaster|salt`);
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 16; i++) {
+    code += chars[l2[i % l2.length] % chars.length];
+    if ((i + 1) % 4 === 0 && i < 15) code += '-';
+  }
+  return code;
+}
+
+// ============ 3) مسارات الترخيص (يستدعيها license.dart) ============
+
+// تفعيل
+app.post('/api/license/activate', (req, res) => {
+  const { device_code, activation_code } = req.body || {};
+  const code = String(device_code || '').trim().toUpperCase();
+  const input = String(activation_code || '').trim().toUpperCase();
+  if (!code || !input) {
+    return res.status(400).json({ ok: false, error: 'بيانات ناقصة' });
+  }
+
+  const expected = generateLicenseKey(code);
+  if (input !== expected) {
+    return res.status(403).json({ ok: false, error: 'كود تفعيل غير صحيح' });
+  }
+
+  const now = new Date().toISOString();
+  const existing = prep('SELECT * FROM licenses WHERE device_code = ?').get(code);
+  if (existing) {
+    if (existing.is_blocked === 1) {
+      return res.status(403).json({ ok: false, error: 'الجهاز موقوف' });
+    }
+    prep(
+      'UPDATE licenses SET activated = 1, activation_code = ?, last_seen = ? WHERE device_code = ?'
+    ).run(expected, now, code);
+  } else {
+    prep(
+      'INSERT INTO licenses (device_code, trial_start, activated, activation_code, last_seen) VALUES (?,?,?,?,?)'
+    ).run(code, now, 1, expected, now);
+  }
+  prep('INSERT INTO audit_log (username, action, details) VALUES (?,?,?)')
+    .run('license_server', 'تفعيل عبر السيرفر', `Device: ${code}`);
+  res.json({ ok: true });
+});
+
+// حالة الترخيص
+app.get('/api/license/status', (req, res) => {
+  const code = String(req.query.device_code || '').trim().toUpperCase();
+  const fp = String(req.query.device_fp || '').trim();
+
+  let existing = null;
+  if (code) existing = prep('SELECT * FROM licenses WHERE device_code = ?').get(code);
+  if (!existing && fp) existing = prep('SELECT * FROM licenses WHERE device_fp = ?').get(fp);
+
+  if (existing) {
+    prep("UPDATE licenses SET last_seen = datetime('now') WHERE id = ?").run(existing.id);
+    return res.json({
+      ok: true,
+      license: {
+        trial_start_at: existing.trial_start,
+        is_activated: existing.activated === 1,
+        is_blocked: existing.is_blocked === 1,
+        activation_code: existing.activation_code || '',
+      },
+    });
+  }
+
+  const now = new Date().toISOString();
+  try {
+    prep('INSERT INTO licenses (device_code, device_fp, trial_start) VALUES (?,?,?)')
+      .run(code || null, fp || null, now);
+  } catch (_) {}
+  res.json({
+    ok: true,
+    license: {
+      trial_start_at: now,
+      is_activated: false,
+      is_blocked: false,
+    },
+  });
+});
+
+// نبضة دورية
+app.post('/api/license/heartbeat', (req, res) => {
+  const { device_code, device_fp, trial_start_at, is_activated } = req.body || {};
+  const code = String(device_code || '').trim().toUpperCase();
+  if (!code) return res.status(400).json({ ok: false });
+
+  const existing = prep('SELECT id FROM licenses WHERE device_code = ?').get(code);
+  if (existing) {
+    prep("UPDATE licenses SET last_seen = datetime('now') WHERE id = ?").run(existing.id);
+  } else {
+    prep(
+      "INSERT INTO licenses (device_code, device_fp, trial_start, activated, last_seen) VALUES (?,?,?,?,datetime('now'))"
+    ).run(
+      code,
+      String(device_fp || ''),
+      String(trial_start_at || new Date().toISOString()),
+      is_activated ? 1 : 0
+    );
+  }
+  res.json({ ok: true });
+});
+
+// ============ 4) مسارات لوحة التحكم ============
+
+function requireAdmin(req, res, next) {
+  const key = req.headers['x-admin-key'] || req.query.key || '';
+  if (String(key) !== ADMIN_KEY) {
+    return res.status(401).json({ ok: false, error: 'غير مصرح' });
+  }
+  next();
+}
+
+app.get('/api/admin/licenses/stats', requireAdmin, (req, res) => {
+  try {
+    const total = prep('SELECT COUNT(*) AS c FROM licenses').get().c;
+    const activated = prep('SELECT COUNT(*) AS c FROM licenses WHERE activated = 1').get().c;
+    const blocked = prep('SELECT COUNT(*) AS c FROM licenses WHERE is_blocked = 1').get().c;
+    const trial = prep('SELECT COUNT(*) AS c FROM licenses WHERE activated = 0 AND is_blocked = 0').get().c;
+    const active24h = prep(
+      "SELECT COUNT(*) AS c FROM licenses WHERE last_seen >= datetime('now','-24 hours')"
+    ).get().c;
+    res.json({ ok: true, stats: { total, activated, blocked, trial, active24h } });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.get('/api/admin/licenses', requireAdmin, (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, parseInt(req.query.limit, 10) || 20);
+    const offset = (page - 1) * limit;
+    const q = String(req.query.q || '').trim();
+    const filter = String(req.query.filter || 'all');
+
+    const whereParts = ['1=1'];
+    const params = [];
+    if (q) {
+      whereParts.push('(device_code LIKE ? OR device_fp LIKE ?)');
+      const like = `%${q}%`;
+      params.push(like, like);
+    }
+    if (filter === 'activated') whereParts.push('activated = 1');
+    else if (filter === 'trial') whereParts.push('activated = 0 AND is_blocked = 0');
+    else if (filter === 'blocked') whereParts.push('is_blocked = 1');
+    const where = whereParts.join(' AND ');
+
+    const total = prep(`SELECT COUNT(*) AS c FROM licenses WHERE ${where}`).get(...params).c;
+    const rows = prep(
+      `SELECT * FROM licenses WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`
+    ).all(...params, limit, offset);
+
+    const nowMs = Date.now();
+    const enriched = rows.map((r) => {
+      let daysLeft = null;
+      let expired = false;
+      if (r.trial_start) {
+        const startMs = new Date(r.trial_start).getTime();
+        const expiryMs = startMs + 10 * 24 * 60 * 60 * 1000;
+        const remaining = Math.ceil((expiryMs - nowMs) / (24 * 60 * 60 * 1000));
+        daysLeft = Math.max(0, remaining);
+        expired = remaining <= 0;
+      }
+      return {
+        id: r.id,
+        device_code: r.device_code || '',
+        device_fp_short: r.device_fp ? String(r.device_fp).substring(0, 12) : '',
+        device_fp: r.device_fp || '',
+        trial_start: r.trial_start || '',
+        trial_days_left: daysLeft,
+        trial_expired: expired,
+        activated: r.activated === 1,
+        is_blocked: r.is_blocked === 1,
+        last_seen: r.last_seen || '',
+        created_at: r.created_at || '',
+      };
+    });
+    res.json({ ok: true, rows: enriched, total, page, limit });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/admin/licenses/:id/block', requireAdmin, (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    prep('UPDATE licenses SET is_blocked = 1 WHERE id = ?').run(id);
+    prep('INSERT INTO audit_log (username, action, details) VALUES (?,?,?)')
+      .run('admin_dashboard', 'حظر جهاز', `ID: ${id}`);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/admin/licenses/:id/unblock', requireAdmin, (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    prep('UPDATE licenses SET is_blocked = 0 WHERE id = ?').run(id);
+    prep('INSERT INTO audit_log (username, action, details) VALUES (?,?,?)')
+      .run('admin_dashboard', 'فك حظر', `ID: ${id}`);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/admin/licenses/:id/reset-trial', requireAdmin, (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const now = new Date().toISOString();
+    prep(
+      'UPDATE licenses SET trial_start = ?, activated = 0, activation_code = NULL, is_blocked = 0 WHERE id = ?'
+    ).run(now, id);
+    prep('INSERT INTO audit_log (username, action, details) VALUES (?,?,?)')
+      .run('admin_dashboard', 'إعادة تعيين التجربة', `ID: ${id}`);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.delete('/api/admin/licenses/:id', requireAdmin, (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    prep('DELETE FROM licenses WHERE id = ?').run(id);
+    prep('INSERT INTO audit_log (username, action, details) VALUES (?,?,?)')
+      .run('admin_dashboard', 'حذف ترخيص', `ID: ${id}`);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// ============ 5) صفحة لوحة التحكم (HTML) ============
+app.get('/admin/licenses', (req, res) => {
+  res.send(`<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>لوحة تحكم الترخيص — NetMaster</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, 'Segoe UI', Tahoma, sans-serif; }
+  body { background: #0F172A; color: #E2E8F0; min-height: 100vh; }
+  .login-overlay { position: fixed; inset: 0; background: #0F172A; display: flex; align-items: center; justify-content: center; z-index: 1000; }
+  .login-card { background: #1E293B; border-radius: 16px; padding: 32px 24px; max-width: 420px; width: 90%; border: 1px solid #334155; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  .login-card h1 { color: #22D3EE; font-size: 22px; text-align: center; margin-bottom: 8px; }
+  .login-card p { color: #94A3B8; font-size: 12px; text-align: center; margin-bottom: 20px; }
+  .login-card input { width: 100%; padding: 12px 16px; border-radius: 10px; border: 1px solid #334155; background: #0F172A; color: #fff; font-size: 14px; margin-bottom: 12px; }
+  .login-card button { width: 100%; padding: 12px; border-radius: 10px; border: none; background: #22D3EE; color: #0F172A; font-weight: bold; font-size: 15px; cursor: pointer; }
+  .login-card button:hover { background: #06B6D4; }
+  .login-error { color: #EF4444; font-size: 12px; text-align: center; margin-top: 8px; }
+  .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
+  .header { display: flex; justify-content: space-between; align-items: center; padding: 16px 0; margin-bottom: 20px; border-bottom: 1px solid #334155; }
+  .header h1 { color: #22D3EE; font-size: 22px; }
+  .header .actions { display: flex; gap: 10px; }
+  .btn { padding: 8px 16px; border-radius: 8px; border: none; cursor: pointer; font-size: 13px; font-weight: 600; }
+  .btn-refresh { background: #1E293B; color: #22D3EE; border: 1px solid #22D3EE; }
+  .btn-logout { background: #7F1D1D; color: #FECACA; }
+  .btn:hover { opacity: 0.85; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .stat-card { background: #1E293B; border-radius: 12px; padding: 16px; border: 1px solid #334155; }
+  .stat-card .label { color: #94A3B8; font-size: 12px; margin-bottom: 6px; }
+  .stat-card .value { font-size: 28px; font-weight: bold; }
+  .stat-card.total .value { color: #22D3EE; }
+  .stat-card.activated .value { color: #10B981; }
+  .stat-card.trial .value { color: #F59E0B; }
+  .stat-card.blocked .value { color: #EF4444; }
+  .stat-card.active .value { color: #A78BFA; }
+  .toolbar { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
+  .toolbar input { flex: 1; min-width: 200px; padding: 10px 14px; border-radius: 8px; border: 1px solid #334155; background: #1E293B; color: #fff; }
+  .filter-group { display: flex; gap: 6px; }
+  .filter-btn { padding: 8px 14px; border-radius: 8px; border: 1px solid #334155; background: #1E293B; color: #94A3B8; cursor: pointer; font-size: 12px; }
+  .filter-btn.active { background: #22D3EE; color: #0F172A; border-color: #22D3EE; font-weight: bold; }
+  .table-wrap { background: #1E293B; border-radius: 12px; overflow: auto; border: 1px solid #334155; }
+  table { width: 100%; border-collapse: collapse; min-width: 900px; }
+  th { background: #0F172A; padding: 12px; text-align: right; font-size: 12px; color: #94A3B8; }
+  td { padding: 12px; border-top: 1px solid #334155; font-size: 12px; }
+  tr:hover { background: #0F172A; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; }
+  .badge.activated { background: #064E3B; color: #6EE7B7; }
+  .badge.trial { background: #78350F; color: #FCD34D; }
+  .badge.expired { background: #450A0A; color: #FCA5A5; }
+  .badge.blocked { background: #7F1D1D; color: #FECACA; }
+  .actions-cell { display: flex; gap: 4px; flex-wrap: wrap; }
+  .action-btn { padding: 5px 10px; border-radius: 6px; border: none; cursor: pointer; font-size: 11px; font-weight: 600; color: #fff; }
+  .action-btn.block { background: #DC2626; }
+  .action-btn.unblock { background: #059669; }
+  .action-btn.reset { background: #D97706; }
+  .action-btn.delete { background: #7F1D1D; }
+  .pagination { display: flex; gap: 8px; align-items: center; justify-content: center; padding: 16px; color: #94A3B8; }
+  .pagination button { padding: 8px 14px; border-radius: 8px; border: 1px solid #334155; background: #1E293B; color: #E2E8F0; cursor: pointer; }
+  .pagination button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .empty { text-align: center; padding: 40px; color: #64748B; }
+  .loading { text-align: center; padding: 40px; color: #22D3EE; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #1E293B; border: 1px solid #22D3EE; border-radius: 10px; padding: 12px 20px; color: #22D3EE; z-index: 999; font-size: 13px; }
+  @media (max-width: 640px) { .container { padding: 12px; } .header h1 { font-size: 18px; } .stats-grid { grid-template-columns: repeat(2, 1fr); } .stat-card .value { font-size: 22px; } }
+</style>
+</head>
+<body>
+
+<div class="login-overlay" id="loginOverlay">
+  <div class="login-card">
+    <h1>🔐 لوحة تحكم الترخيص</h1>
+    <p>NetMaster License Dashboard</p>
+    <input type="password" id="adminKeyInput" placeholder="أدخل مفتاح الأدمن" />
+    <button onclick="login()">دخول</button>
+    <div class="login-error" id="loginError"></div>
+  </div>
+</div>
+
+<div class="container" id="mainContainer" style="display:none;">
+  <div class="header">
+    <h1>📱 إدارة تراخيص الأجهزة</h1>
+    <div class="actions">
+      <button class="btn btn-refresh" onclick="refreshAll()">🔄 تحديث</button>
+      <button class="btn btn-logout" onclick="logout()">🚪 خروج</button>
+    </div>
+  </div>
+
+  <div class="stats-grid">
+    <div class="stat-card total"><div class="label">إجمالي الأجهزة</div><div class="value" id="statTotal">—</div></div>
+    <div class="stat-card activated"><div class="label">مفعّلة</div><div class="value" id="statActivated">—</div></div>
+    <div class="stat-card trial"><div class="label">تجربة</div><div class="value" id="statTrial">—</div></div>
+    <div class="stat-card blocked"><div class="label">محظورة</div><div class="value" id="statBlocked">—</div></div>
+    <div class="stat-card active"><div class="label">نشطة (24 ساعة)</div><div class="value" id="statActive24h">—</div></div>
+  </div>
+
+  <div class="toolbar">
+    <input type="text" id="searchInput" placeholder="🔍 ابحث بكود الجهاز أو البصمة..." oninput="debouncedSearch()" />
+    <div class="filter-group">
+      <button class="filter-btn active" data-filter="all" onclick="setFilter('all')">الكل</button>
+      <button class="filter-btn" data-filter="activated" onclick="setFilter('activated')">مفعّلة</button>
+      <button class="filter-btn" data-filter="trial" onclick="setFilter('trial')">تجربة</button>
+      <button class="filter-btn" data-filter="blocked" onclick="setFilter('blocked')">محظورة</button>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>كود الجهاز</th>
+          <th>البصمة</th>
+          <th>الحالة</th>
+          <th>أيام التجربة</th>
+          <th>آخر ظهور</th>
+          <th>إجراءات</th>
+        </tr>
+      </thead>
+      <tbody id="tableBody">
+        <tr><td colspan="7" class="loading">⏳ جاري التحميل...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="pagination">
+    <button id="btnPrev" onclick="changePage(-1)">◀ السابق</button>
+    <span id="pageInfo">—</span>
+    <button id="btnNext" onclick="changePage(1)">التالي ▶</button>
+  </div>
+</div>
+
+<script>
+let adminKey = localStorage.getItem('adminKey') || '';
+let currentPage = 1;
+let currentFilter = 'all';
+let currentQuery = '';
+let totalPages = 1;
+let searchTimer = null;
+
+function showToast(msg, isError = false) {
+  const t = document.createElement('div');
+  t.className = 'toast';
+  if (isError) { t.style.borderColor = '#EF4444'; t.style.color = '#FCA5A5'; }
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
+async function api(path, opts = {}) {
+  const headers = { 'x-admin-key': adminKey, ...(opts.headers || {}) };
+  const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401) { logout(); throw new Error('جلسة منتهية'); }
+  return res.json();
+}
+
+async function login() {
+  const key = document.getElementById('adminKeyInput').value.trim();
+  if (!key) return;
+  try {
+    const res = await fetch('/api/admin/licenses/stats', { headers: { 'x-admin-key': key } });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'مفتاح خاطئ');
+    adminKey = key;
+    localStorage.setItem('adminKey', key);
+    document.getElementById('loginOverlay').style.display = 'none';
+    document.getElementById('mainContainer').style.display = 'block';
+    refreshAll();
+  } catch (e) {
+    document.getElementById('loginError').textContent = '❌ مفتاح غير صحيح';
+  }
+}
+
+function logout() {
+  localStorage.removeItem('adminKey');
+  location.reload();
+}
+
+async function loadStats() {
+  try {
+    const data = await api('/api/admin/licenses/stats');
+    if (!data.ok) return;
+    document.getElementById('statTotal').textContent = data.stats.total;
+    document.getElementById('statActivated').textContent = data.stats.activated;
+    document.getElementById('statTrial').textContent = data.stats.trial;
+    document.getElementById('statBlocked').textContent = data.stats.blocked;
+    document.getElementById('statActive24h').textContent = data.stats.active24h;
+  } catch (_) {}
+}
+
+function formatDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  const diffMs = Date.now() - d;
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return 'الآن';
+  if (diffMin < 60) return 'منذ ' + diffMin + ' دقيقة';
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return 'منذ ' + diffHr + ' ساعة';
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return 'منذ ' + diffDay + ' يوم';
+  return d.toLocaleDateString('ar');
+}
+
+async function loadLicenses() {
+  const body = document.getElementById('tableBody');
+  body.innerHTML = '<tr><td colspan="7" class="loading">⏳ جاري التحميل...</td></tr>';
+  try {
+    const q = new URLSearchParams({ page: currentPage, limit: 20, filter: currentFilter, q: currentQuery });
+    const data = await api('/api/admin/licenses?' + q.toString());
+    if (!data.ok) { body.innerHTML = '<tr><td colspan="7" class="empty">خطأ في التحميل</td></tr>'; return; }
+
+    totalPages = Math.max(1, Math.ceil(data.total / data.limit));
+    document.getElementById('pageInfo').textContent = 'صفحة ' + data.page + ' من ' + totalPages;
+    document.getElementById('btnPrev').disabled = data.page <= 1;
+    document.getElementById('btnNext').disabled = data.page >= totalPages;
+
+    if (data.rows.length === 0) {
+      body.innerHTML = '<tr><td colspan="7" class="empty">لا توجد أجهزة مسجلة</td></tr>';
+      return;
+    }
+
+    body.innerHTML = data.rows.map(function(r) {
+      let statusBadge;
+      if (r.is_blocked) statusBadge = '<span class="badge blocked">🚫 محظور</span>';
+      else if (r.activated) statusBadge = '<span class="badge activated">✅ مفعّل</span>';
+      else if (r.trial_expired) statusBadge = '<span class="badge expired">⌛ انتهت التجربة</span>';
+      else statusBadge = '<span class="badge trial">⏳ تجربة</span>';
+
+      const trialText = r.activated ? '—' : (r.trial_expired ? '0' : (r.trial_days_left + ' يوم'));
+
+      let actions = '';
+      if (r.is_blocked) {
+        actions += '<button class="action-btn unblock" onclick="doAction(' + r.id + ', \'unblock\')">فك الحظر</button>';
+      } else {
+        actions += '<button class="action-btn block" onclick="confirmAction(' + r.id + ', \'block\', \'حظر هذا الجهاز؟\')">حظر</button>';
+      }
+      actions += '<button class="action-btn reset" onclick="confirmAction(' + r.id + ', \'reset-trial\', \'إعادة تعيين التجربة؟\')">إعادة تجربة</button>';
+      actions += '<button class="action-btn delete" onclick="confirmAction(' + r.id + ', \'delete\', \'حذف نهائي؟\')">حذف</button>';
+
+      return '<tr>' +
+        '<td>#' + r.id + '</td>' +
+        '<td style="font-family:monospace;font-size:11px">' + r.device_code + '</td>' +
+        '<td style="font-family:monospace;font-size:11px" title="' + r.device_fp + '">' + r.device_fp_short + '</td>' +
+        '<td>' + statusBadge + '</td>' +
+        '<td>' + trialText + '</td>' +
+        '<td>' + formatDate(r.last_seen) + '</td>' +
+        '<td><div class="actions-cell">' + actions + '</div></td>' +
+        '</tr>';
+    }).join('');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="7" class="empty">خطأ: ' + e.message + '</td></tr>';
+  }
+}
+
+function confirmAction(id, action, msg) {
+  if (!confirm(msg)) return;
+  doAction(id, action);
+}
+
+async function doAction(id, action) {
+  try {
+    let res;
+    if (action === 'delete') {
+      res = await api('/api/admin/licenses/' + id, { method: 'DELETE' });
+    } else {
+      res = await api('/api/admin/licenses/' + id + '/' + action, { method: 'POST' });
+    }
+    if (res.ok) { showToast('✅ تم التنفيذ'); refreshAll(); }
+    else { showToast('❌ ' + (res.error || 'خطأ'), true); }
+  } catch (e) {
+    showToast('❌ ' + e.message, true);
+  }
+}
+
+function setFilter(f) {
+  currentFilter = f;
+  currentPage = 1;
+  document.querySelectorAll('.filter-btn').forEach(function(b) {
+    b.classList.toggle('active', b.dataset.filter === f);
+  });
+  loadLicenses();
+}
+
+function debouncedSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(function() {
+    currentQuery = document.getElementById('searchInput').value.trim();
+    currentPage = 1;
+    loadLicenses();
+  }, 400);
+}
+
+function changePage(delta) {
+  const newPage = currentPage + delta;
+  if (newPage < 1 || newPage > totalPages) return;
+  currentPage = newPage;
+  loadLicenses();
+}
+
+function refreshAll() { loadStats(); loadLicenses(); }
+
+window.addEventListener('DOMContentLoaded', function() {
+  if (adminKey) {
+    document.getElementById('loginOverlay').style.display = 'none';
+    document.getElementById('mainContainer').style.display = 'block';
+    refreshAll();
+  }
+});
+
+setInterval(function() {
+  if (document.getElementById('mainContainer').style.display !== 'none') loadStats();
+}, 30000);
+</script>
+</body>
+</html>`);
+});
+
+// ========================================================================
+// ==================== نهاية قسم الترخيص ================================
+// ========================================================================
 
 // ---- CRUD عام لكل الجداول ----
 app.get('/api/:table', (req, res) => {
